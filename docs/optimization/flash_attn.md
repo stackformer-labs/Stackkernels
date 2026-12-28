@@ -118,4 +118,12 @@ When generating tokens during LLM inference ($S_q = 1$ and $S_k \gg 1$), paralle
    $$w_s = \text{partial\_lse}_s \cdot \exp(\text{partial\_max}_s - m_{\text{global}})$$
    $$O = \frac{\sum_s w_s \cdot \text{partial\_out}_s}{\sum_s w_s}$$
 
-This parallelizes token generation across 100+ GPU SMs, achieving near-linear speedups for long-context inference.
+This parallelizes token generation across GPU SMs for long-context inference.
+
+---
+
+## 7. `v0.2.0` Numerical & Hardware Guards
+
+- **`flash_fwd`**: Guards all-masked causal rows (`S_q > S_k`, where `new_m == -inf`) via `is_all_masked` and `new_m_safe` so `(-inf) - (-inf) = NaN` cannot occur.
+- **`flash_bwd`**: Computes `batch_id = pid_bh // H_q` and `head_q = pid_bh % H_q` using `stride_ob`/`stride_dob`/`stride_db` in `_bwd_preprocess_kernel`, and keeps `do` in its input dtype (`fp16`/`bf16`) in both `_flash_bwd_dq_kernel` and `_flash_bwd_dkv_kernel` so Tensor Cores are used.
+- **`flash_decode`**: Rounds `SPLIT_KV` to `triton.next_power_of_2(split_kv)` with `mask_s = offs_s < num_splits` (fixing crashes for non-power-of-2 splits), guards empty splits against `-inf`, and promotes `q`, `k`, and `v` to `tl.float32` to prevent FP16 overflow.

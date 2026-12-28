@@ -147,27 +147,4 @@ class RoPE(nn.Module):
         return apply_rope(q, k, self.cos, self.sin, start_pos=start_pos)
 
 
-# Custom op for torch.compile
-try:
-    @torch.library.custom_op("stackkernels::rope_op", mutates_args=())
-    def _rope_op(
-        x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        start_pos: int,
-    ) -> torch.Tensor:
-        return RoPEFunction.apply(x, cos, sin, start_pos)
-
-    @_rope_op.register_fake
-    def _rope_op_fake(
-        x: torch.Tensor,
-        cos: torch.Tensor,
-        sin: torch.Tensor,
-        start_pos: int,
-    ) -> torch.Tensor:
-        return torch.empty_like(x)
-except Exception:
-    pass
-
-
 __all__ = ["apply_rope", "RoPE", "RoPEFunction", "precompute_freqs"]

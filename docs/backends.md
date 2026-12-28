@@ -1,39 +1,35 @@
 # Backends and Fallback System
 
-This page explains how StackKernels selects execution backends, manages fallback behavior across heterogeneous environments, and enables debugging with the reference implementations.
+This page explains how StackKernels `v0.2.0` selects execution backends, handles hardware capability fallbacks (including Tesla T4 `bfloat16`), and runs reference implementations for debugging and CPU testing.
 
 ---
 
 ## Backend Selection Overview
 
-StackKernels supports three operational backends configured through `stackkernels.options`:
+StackKernels supports three backend modes configured via `stackkernels.options`:
 
 | Backend Name | Behavior | Target Use Case |
 |:---|:---|:---|
-| `"auto"` (default) | Automatically executes Triton kernels on CUDA devices; routes CPU tensors to pure framework reference code. | Production training and inference on GPU clusters and local workstations. |
-| `"triton"` | Forces execution of Triton kernels. Raises an exception if CUDA is unavailable, unless `TRITON_INTERPRET=1` is set. | Kernel development, validation, and benchmarking of GPU pipelines. |
-| `"reference"` | Bypasses Triton kernels entirely, executing pure PyTorch or JAX eager reference code. | Unit testing on CPU, gradient debugging, and verifying numerical consistency. |
+| `"auto"` (default) | Executes Triton kernels on CUDA devices (automatically falling back for `bfloat16` on `< sm80`, and for `layer_norm`/`fused_add_norm` when `N > 8192`); routes CPU tensors to pure reference code. | Training and inference across GPU and CPU environments. |
+| `"triton"` | Requests Triton execution (still automatically falls back to PyTorch reference for `bfloat16` on pre-Ampere GPUs `< sm80`, and `layer_norm`/`fused_add_norm` when `N > 8192`). | Kernel validation and GPU benchmarking. |
+| `"reference"` | Bypasses Triton kernels entirely, executing pure PyTorch or JAX reference code. | CPU unit tests, gradient checks, and numerical debugging. |
 
 ---
 
 ## Configuring the Backend
 
-You can configure the active backend in Python code using `stackkernels.options()` or `stackkernels.set_backend()`:
-
 ```python
 import stackkernels
 
-# Configure backend using options()
+# Switch to reference mode
 stackkernels.options(backend="reference")
-
-# Check current backend
 print(stackkernels.get_backend())  # "reference"
 
-# Switch back to automatic mode
+# Switch back to automatic routing
 stackkernels.set_backend("auto")
 ```
 
-Alternatively, set the backend globally using the `STACKKERNELS_BACKEND` environment variable before executing your application:
+Or via environment variable before launching Python:
 
 ```bash
 export STACKKERNELS_BACKEND=reference
@@ -46,37 +42,26 @@ pytest tests/ops/test_rms_norm.py
 
 ### PyTorch Dispatch Pipeline
 
-In `stackkernels.torch`, every functional call delegates to a custom `torch.autograd.Function`. During the forward pass:
+In `stackkernels.torch`, each operator delegates to a `torch.autograd.Function` that checks `should_use_triton(tensor)`:
 
-1. The function evaluates `should_use_triton(tensor)`:
-    - If `get_backend() == "reference"`, returns `False`.
-    - If `get_backend() == "triton"`, returns `True`.
-    - If `get_backend() == "auto"`, returns `True` if `tensor.is_cuda` is true, otherwise `False`.
-2. When Triton is selected:
-    - Inputs are verified for memory contiguity using `ensure_contiguous()`.
-    - Higher-dimensional tensors are flattened to 2D matrices where required by the kernel.
-    - `stackkernels._opt.pick()` resolves the optimal block dimensions and pipeline stages for the device.
-    - The core Triton kernel executes.
-3. When reference fallback is selected:
-    - Execution routes directly to `src/stackkernels/_reference/torch/`.
-    - Calculations run in FP32 precision where appropriate for maximum numerical fidelity.
-    - Autograd graphs are tracked natively via standard PyTorch operations.
+1. If `get_backend() == "reference"`, return `False`.
+2. If `tensor.is_cuda and tensor.dtype == torch.bfloat16` and `torch.cuda.get_device_capability(tensor.device) < (8, 0)` (e.g., Tesla T4 `sm75`), return `False` (automatic reference fallback).
+3. If `get_backend() == "triton"`, return `True`.
+4. If `get_backend() == "auto"`, return `True` if `tensor.is_cuda`, else `False`.
 
-### JAX Dispatch Pipeline
+Additionally, `LayerNormFunction` and `FusedAddNormFunction` check `x.shape[-1] <= 8192` and route wider hidden dimensions cleanly to the PyTorch reference implementation (`rms_norm` handles `N > 8192` directly in Triton via a chunked loop).
 
-In `stackkernels.jax`:
+When Triton is selected, inputs are made contiguous (`ensure_contiguous()`), flattened to 2D where required, and passed to the `_core` launcher. When reference fallback is selected, standard PyTorch ops run with `float32` accumulation where appropriate.
 
-- Operations are wrapped with `jax.custom_vjp` to ensure seamless automatic differentiation.
-- For GPU compilation, kernels bind to Triton through `jax.triton_call`.
-- On CPU platforms, JAX primitives invoke pure JAX implementations registered in `src/stackkernels/_reference/jax/`, supporting `jax.jit`, `jax.vmap`, and `jax.grad`.
+### JAX Execution Path
+
+In `v0.2.0`, `stackkernels.jax` executes **pure JAX reference implementations** from `src/stackkernels/_reference/jax/` (wrapped with `jax.custom_vjp` where defined). It does **not** invoke Triton kernels.
 
 ---
 
 ## Environment Variables Reference
 
-The following environment variables control library behavior:
-
-- `STACKKERNELS_BACKEND`: Sets default backend mode (`auto`, `triton`, or `reference`).
-- `STACKKERNELS_CACHE_DIR`: Directory path for saving and loading autotuning cache files. Defaults to `~/.cache/stackkernels/`.
-- `TRITON_INTERPRET`: When set to `"1"`, instructs OpenAI Triton to execute kernels in software emulation mode on CPU. Used primarily for inspecting Triton kernel internals when no GPU is present.
+- `STACKKERNELS_BACKEND`: Default backend mode (`auto`, `triton`, or `reference`).
+- `STACKKERNELS_CACHE_DIR`: Directory path for tuning and calibration JSON cache files (default: `~/.cache/stackkernels/`).
+- `STACKKERNELS_GPU_ARCH`: Overrides architecture string returned by `get_gpu_arch()` (setting `"cpu"` forces a CPU `DeviceProfile`).
 

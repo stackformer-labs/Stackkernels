@@ -15,13 +15,13 @@
 
 # StackKernels
  
-**Fast, fused Triton kernels for transformer models — PyTorch and JAX backends.**
+**Fast, fused Triton kernels for transformer models — PyTorch Triton frontend with pure JAX reference backend (`v0.2.0`).**
 
 ---
 
 ## What is StackKernels?
 
-StackKernels is a library of fused GPU kernels written in OpenAI Triton for transformer training and inference. It provides clean, autograd-compatible frontends for both PyTorch and JAX. While originally engineered as the high-throughput kernel engine for the Stackformer architecture, StackKernels can be used as a standalone dependency in any deep learning project.
+StackKernels is a library of fused GPU kernels written in OpenAI Triton for transformer training and inference on PyTorch, paired with pure JAX reference implementations (`custom_vjp` / autodiff-compatible, no Triton kernels yet). While originally engineered as the kernel engine for the Stackformer architecture, StackKernels can be used as a standalone dependency in any deep learning project.
 
 ---
 
@@ -30,56 +30,66 @@ StackKernels is a library of fused GPU kernels written in OpenAI Triton for tran
 Standard deep learning frameworks evaluate multi-step neural network layers by launching separate GPU kernels for each elementary arithmetic operation. This pattern writes intermediate tensors to high-bandwidth memory (HBM) only to read them back immediately in the subsequent kernel, saturating memory bandwidth and driving up peak memory consumption.
 
 StackKernels addresses these limitations:
-- **Memory Fusion**: Fuses residual additions with normalizations, non-linearities with gating multiplications, and linear projections with cross-entropy loss directly inside GPU register files and SRAM.
-- **Drastic Peak Memory Reduction**: By computing linear projection and online softmax cross-entropy in a single fused tiled loop, large language model training avoids materializing full vocabulary logit matrices in global memory.
+- **Memory Fusion**: Fuses residual additions with normalizations, non-linearities with gating multiplications, and attention forward/backward passes inside GPU registers and SRAM.
+- **Chunked Linear Cross-Entropy**: `fused_linear_cross_entropy` chunks over the token dimension with `torch.matmul` and runs Triton online-softmax cross-entropy per chunk, avoiding materializing the full `(M, V)` logits matrix in global memory (it is not a single fused SRAM GEMM kernel).
 - **Device-Aware Execution**: Block dimensions, warp counts, and pipeline stages are derived directly from the physical characteristics of your GPU (SM count, register limits, shared memory) rather than fragile static constants.
-- **CPU Reference Fallback**: Automatically routes execution to pure PyTorch or JAX reference code on CPU, allowing local debugging and CI test execution without requiring a CUDA GPU.
+- **CPU Reference Fallback**: Automatically routes execution to pure PyTorch or JAX reference code on CPU (and for `bfloat16` on pre-Ampere GPUs such as Tesla T4 `sm75`), allowing local debugging and CI test execution without requiring a CUDA GPU.
 
 ---
 
 ## Supported Operations Status
 
-The table below reflects the real implementation and validation status of operations in the repository:
+The table below reflects the real implementation status of operations in `v0.2.0`:
 
-| Operation | PyTorch Wrapper | JAX Wrapper | Backward Pass | Validated on T4 | Notes |
-|:---|:---:|:---:|:---:|:---:|:---|
-| `rms_norm` | Yes | Yes | Yes | Yes | Functional + `RMSNorm` module. Single-pass row reduction up to $D=8192$. |
-| `layer_norm` | Yes | Yes | Yes | Yes | Functional + `LayerNorm` module. Single-pass mean and variance reduction. |
-| `fused_add_norm` | Yes | Yes | Yes | Yes | Fused residual add + norm (RMSNorm or LayerNorm). Dual output gradients. |
-| `swiglu` | Yes | Yes | Yes | Yes | Fused `silu(gate) * up`. Automatic chunking if `up` is None. |
-| `geglu` | Yes | Yes | Yes | Yes | Fused `gelu(gate) * up` (tanh approximation). |
-| `reglu` | Yes | Yes | Yes | Yes | Fused `relu(gate) * up`. |
-| `glu` | Yes | Yes | Yes | Yes | General GLU dispatcher (`silu`, `gelu`, `relu`). |
-| `gelu` | Yes | Yes | Yes | Yes | Elementwise GELU (exact erf or tanh approximation). |
-| `silu` | Yes | Yes | Yes | Yes | Elementwise SiLU (Swish). |
-| `relu` | Yes | Yes | Yes | Yes | Elementwise ReLU. |
-| `leaky_relu` | Yes | Yes | Yes | Yes | Elementwise LeakyReLU with configurable negative slope. |
-| `sigmoid` | Yes | Yes | Yes | Yes | Elementwise Sigmoid. |
-| `apply_rope` | Yes | Yes | Yes | Yes | Functional + `RoPE` module. Supports GQA/MQA, `start_pos > 0`. |
-| `cross_entropy` | Yes | Yes | Yes | Yes | Online softmax CE, `ignore_index`, `label_smoothing`, reductions. |
-| `fused_linear_cross_entropy` | Yes | Yes | Yes | Yes | Fused GEMM + CE without materializing logits. |
-| `flash_attention` | Yes | Yes | Yes | Yes | FlashAttention-2 fwd & bwd. MHA, GQA, MQA, causal bottom-right mask. |
-| `flash_decode` | Yes | Yes | No (inf. only) | Yes | Split-KV FlashDecode for single-token generation ($S_q = 1$). |
-| `dropout` | Yes | Yes | Yes | Yes | Low-memory Philox PRNG dropout without saving mask. |
-| `fused_dropout_add` | Yes | Yes | Yes | Yes | Fused dropout + residual addition without extra tensor allocations. |
+| Operation | PyTorch (Triton on CUDA) | JAX (`stackkernels.jax`) | Backward Pass | Notes |
+|:---|:---:|:---:|:---:|:---|
+| `rms_norm` | Yes | Ref only | Yes | Functional + `RMSNorm` module. Chunked loop when `D > BLOCK_SIZE` (e.g. `D > 8192`). `dW` uses `float32` `tl.atomic_add` (nondeterministic rounding). |
+| `layer_norm` | Yes | Ref only | Yes | Functional + `LayerNorm` module. Single-pass row reduction. `dW`/`dB` use `float32` `tl.atomic_add` (nondeterministic rounding). |
+| `fused_add_norm` | Yes | Ref only | Yes | Fused residual add + norm (RMSNorm or LayerNorm). `dW`/`dB` use `float32` `tl.atomic_add` (nondeterministic rounding). |
+| `swiglu` | Yes | Ref only | Yes | Fused `silu(gate) * up`. Automatic chunking if `up` is None. |
+| `geglu` | Yes | Ref only | Yes | Fused `gelu(gate) * up` (numerically stable tanh approximation). |
+| `reglu` | Yes | Ref only | Yes | Fused `relu(gate) * up`. |
+| `glu` | Yes | Ref only | Yes | General GLU dispatcher (`silu`, `gelu`, `relu`). Validates `gate.shape == up.shape`. |
+| `gelu` | Yes | Ref only | Yes | Elementwise GELU (exact erf or numerically stable tanh approximation). |
+| `silu` | Yes | Ref only | Yes | Elementwise SiLU (Swish). |
+| `relu` | Yes | Ref only | Yes | Elementwise ReLU. |
+| `leaky_relu` | Yes | Ref only | Yes | Elementwise LeakyReLU with configurable negative slope. |
+| `sigmoid` | Yes | Ref only | Yes | Elementwise Sigmoid. |
+| `apply_rope` | Yes | Ref only | Yes | Functional + `RoPE` module. Supports GQA/MQA, `start_pos >= 0` with bounds validation. |
+| `cross_entropy` | Yes | Ref only | Yes | Online softmax CE, `ignore_index`, `label_smoothing`, scalar/per-token grads, sync-free autograd. |
+| `fused_linear_cross_entropy` | Yes | Ref only | Yes | Chunked token-level `torch.matmul` + Triton online-softmax CE (not a single SRAM GEMM kernel). Accumulates `dweight`/`dbias` in `float32`. |
+| `flash_attention` | Yes | Ref only | Yes | FlashAttention-2 fwd & bwd. MHA, GQA, MQA, causal bottom-right mask (all-masked rows guarded). |
+| `flash_decode` | Yes | Ref only | No (inf. only) | Split-KV FlashDecode for single-token generation (`S_q = 1`). Supports non-power-of-2 splits; `float32` accumulation. |
+| `dropout` | Yes | Ref only | Yes | Low-memory Philox PRNG dropout (PyTorch) / pure JAX (requires explicit `key` when training). Pass explicit `seed` for CUDA Graphs. |
+| `fused_dropout_add` | Yes | Ref only | Yes | Fused dropout + residual addition. Pass explicit `seed` for CUDA Graphs (PyTorch) and explicit `key` when training (JAX). |
 
-### Operations in Development (Not Yet Implemented)
+> **Note on JAX**: `stackkernels.jax` currently executes pure JAX reference implementations (`_reference/jax`) with `custom_vjp` gradients where defined; it does **not** invoke Triton kernels in `v0.2.0`.
+>
+> **Note on `torch.compile`**: Unused `torch.library.custom_op` stubs were removed in `v0.2.0`. Public PyTorch operators invoke `torch.autograd.Function.apply(...)` directly; graph-break-free `torch.library.custom_op` integration (with `register_autograd` and `opcheck` coverage) is planned for a future release.
 
-The following operators currently exist as roadmap stubs and are planned for future releases:
-- In-place KV-cache update (`src/stackkernels/torch/cache.py`)
-- Fused Top-K / Top-P sampling (`src/stackkernels/torch/sampling.py`)
+### Unimplemented Roadmap Stubs
+
+The following files exist only as minimal placeholder stubs and are **not implemented** in `v0.2.0`:
+- Paged KV attention (`src/stackkernels/_core/attention/paged.py`)
+- Packed varlen FlashAttention (`src/stackkernels/_core/attention/varlen.py`)
+- In-place KV-cache update (`src/stackkernels/_core/cache/kv_update.py`)
+- Fused Top-K / Top-P sampling (`src/stackkernels/_core/sampling/topk_topp.py`)
 
 ---
 
 ## Installation
 
-StackKernels requires Python 3.9 or newer and Triton 2.3 or newer.
+StackKernels requires Python 3.9 or newer. `triton>=2.3` is an **optional peer dependency** (typically bundled with PyTorch on Linux CUDA, or installable via the `[triton]` extra) so CPU, macOS, Windows, and ROCm installs do not break.
 
 ```bash
-# PyTorch extra
-pip install "stackkernels[torch]"
+# Core package (no mandatory Triton dependency)
+pip install stackkernels
 
-# JAX extra
+# PyTorch extra (plus optional Triton peer extra)
+pip install "stackkernels[torch]"
+pip install "stackkernels[torch,triton]"
+
+# JAX extra (pure JAX reference implementations)
 pip install "stackkernels[jax]"
 
 # Editable source install for development
@@ -186,29 +196,29 @@ StackKernels strictly enforces isolation between computational layers:
        ▼                                         ▼
 ┌───────────────────────┐               ┌───────────────────────┐
 │ stackkernels.torch    │               │ stackkernels.jax      │
-│ (Autograd functions,  │               │ (custom_vjp,          │
-│  torch.compile,       │               │  triton_call,         │
-│  nn.Modules)          │               │  JIT transforms)      │
-└──────────┬────────────┘               └──────────┬────────────┘
-           │                                       │
-           └───────────────────┬───────────────────┘
-                               ▼
-                  ┌─────────────────────────┐
-                  │ stackkernels._opt       │
-                  │ (pick, tune, occupancy, │
-                  │  classes, constraints)  │
-                  └────────────┬────────────┘
-                               ▼
-                  ┌─────────────────────────┐
-                  │ stackkernels._core      │
-                  │ (Pure Triton kernels,   │
-                  │  KERNEL_REV integers)   │
-                  └─────────────────────────┘
+│ (Autograd functions,  │               │ (Pure JAX reference   │
+│  nn.Modules, fallback │               │  implementations &    │
+│  routing)             │               │  custom_vjp; no       │
+└──────────┬────────────┘               │  Triton kernels yet)  │
+           │                            └───────────────────────┘
+           ▼
+┌─────────────────────────┐
+│ stackkernels._opt       │
+│ (pick, tune, occupancy, │
+│  classes, constraints)  │
+└────────────┬────────────┘
+             ▼
+┌─────────────────────────┐
+│ stackkernels._core      │
+│ (Triton kernels,        │
+│  PyTorch launchers,     │
+│  KERNEL_REV integers)   │
+└─────────────────────────┘
 ```
 
-- **Layer 1: Core (`_core/`)**: Pure Triton kernels. Modules in `_core` never import `torch`, `jax`, or `_opt`.
-- **Layer 2: Optimization (`_opt/`)**: Pure Python heuristics, constraint verification, occupancy models, and persistent tuning cache.
-- **Layer 3: Bindings (`torch/`, `jax/`)**: Framework adapters handling tensor layout, autograd graphs, and fallback routing.
+- **Layer 1: Core (`_core/`)**: Triton GPU kernels and their Python/PyTorch launcher functions (currently importing `torch` and helper utilities from `_opt`).
+- **Layer 2: Optimization (`_opt/`)**: Pure Python heuristics, constraint verification, occupancy models, benchmarking harness, and persistent tuning cache.
+- **Layer 3: Bindings (`torch/`, `jax/`)**: Framework adapters handling tensor layout, autograd graphs, and fallback routing. `stackkernels.jax` currently wraps pure JAX reference code (`_reference/jax/`) without Triton kernels.
 
 ---
 
@@ -233,7 +243,27 @@ For detailed instructions, see the [Tuning Guide](docs/optimization/tuning_guide
 ## Performance
 
 <!-- PERFORMANCE:START -->
-Benchmarks have not been published yet. They will appear here after the T4 benchmark run, generated from `docs/benchmarks.md`.
+> **Status:** *Pending T4 `fp16` benchmark run.* Run `local_benchmarks/t4_benchmark_suite.ipynb` (gitignored) on a free-tier Colab/Kaggle **NVIDIA Tesla T4 (`sm75`, 16 GB VRAM)** and paste the generated Markdown summary table below.
+
+**Environment (fill after run):** `NVIDIA Tesla T4 (sm75, 16 GB)` · `dtype: float16` (native BF16 unavailable on `sm75`) · `PyTorch: TBD` · `Triton: TBD` · `Liger-Kernel: TBD` · `StackKernels: v0.2.0` · `warmup=20, iters=50, L2 flush=on`
+
+| Operator | Shape | Mode | StackKernels (ms / MB) | PyTorch Eager (ms / MB) | `torch.compile` (ms / MB) | Liger-Kernel (ms / MB) | Speedup vs Eager | Peak VRAM Delta vs Eager |
+|:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
+| `rms_norm` | `4096x1024` | Fwd+Bwd | — | — | — | — | — | — |
+| `rms_norm` | `4096x2048` | Fwd+Bwd | — | — | — | — | — | — |
+| `rms_norm` | `4096x4096` | Fwd+Bwd | — | — | — | — | — | — |
+| `swiglu` | `4096x2048` | Fwd+Bwd | — | — | — | — | — | — |
+| `swiglu` | `4096x4096` | Fwd+Bwd | — | — | — | — | — | — |
+| `swiglu` | `4096x8192` | Fwd+Bwd | — | — | — | — | — | — |
+| `rope` | `2x1024x(16/4)x64` | Fwd+Bwd | — | — | — | — | — | — |
+| `rope` | `2x1024x(16/4)x128` | Fwd+Bwd | — | — | — | — | — | — |
+| `fused_linear_ce` | `2048x2048 -> 32000` | Fwd+Bwd | — | — | N/A | — | — | — |
+| `fused_linear_ce` | `2048x2048 -> 64000` | Fwd+Bwd | — | — | N/A | — | — | — |
+| `flash_attention` (MHA) | `2x8x512x64` causal | Fwd+Bwd | — | — | SDPA: — | N/A | — | — |
+| `flash_attention` (MHA) | `2x8x1024x64` causal | Fwd+Bwd | — | — | SDPA: — | N/A | — | — |
+| `flash_attention` (MHA) | `2x8x2048x64` causal | Fwd+Bwd | — | — | SDPA: — | N/A | — | — |
+| `flash_attention` (GQA) | `2x(8/2)x1024x64` causal | Fwd+Bwd | — | — | SDPA: — | N/A | — | — |
+| Mini-Transformer Block | `2x1024x1024` | Fwd+Bwd | — | — | — | — | — | — |
 <!-- PERFORMANCE:END -->
 
 ---
@@ -285,18 +315,17 @@ For the complete runnable example, see `examples/stackformer_integration.py` and
 ```text
 stackkernels/
 ├── .github/workflows/          # CI and documentation workflows
-├── benchmarks/                 # Microbenchmarks and result JSON artifacts
 ├── docs/                       # MkDocs documentation site source
 │   ├── api/                    # Autogenerated API references
 │   ├── optimization/           # Tuning guides and design documentation
-│   └── user_guide/             # Per-operator guides and signatures
+│   └── user_guide/             # Per-operator guides and tutorials
 ├── examples/                   # Runnable PyTorch, JAX, and Stackformer examples
 ├── src/stackkernels/
-│   ├── _core/                  # Pure Triton kernels (Layer 1)
+│   ├── _core/                  # Triton kernels and PyTorch launchers (Layer 1)
 │   ├── _opt/                   # Device-aware optimization and cache (Layer 2)
 │   ├── _reference/             # Pure PyTorch and JAX reference fallbacks
 │   ├── torch/                  # PyTorch autograd bindings and modules (Layer 3a)
-│   └── jax/                    # JAX custom_vjp bindings (Layer 3b)
+│   └── jax/                    # Pure JAX reference bindings (Layer 3b)
 ├── tests/                      # Unit tests covering CPU, GPU, and optimization logic
 ├── mkdocs.yml                  # Material for MkDocs configuration
 └── pyproject.toml              # Build specifications and optional dependencies
@@ -306,9 +335,13 @@ stackkernels/
 
 ## Roadmap & Known Limitations
 
-- **Hardware Validation**: Production validation is currently complete for NVIDIA Tesla T4 (sm75). Validation on Ampere (A100) and Hopper (H100) is in progress.
+- **Hardware Validation**: GPU kernel fixes in `v0.2.0` include CUDA-gated regression tests in `tests/test_audit_regressions.py` and should be re-run on CUDA hardware (e.g., Tesla T4 / Ampere / Hopper) prior to release tagging.
 - **Native BF16**: Requires compute capability sm80 or newer; sm75 (T4) falls back to reference code.
-- **Unimplemented Kernels**: In-place KV-cache update and generation sampling are roadmap milestones and exist currently as stubs.
+- **JAX Backend**: `stackkernels.jax` currently uses pure JAX reference implementations (no Triton kernels yet).
+- **`torch.compile`**: Unused `torch.library.custom_op` stubs were removed in `v0.2.0`; full `register_autograd` + `opcheck` support is deferred to a future release.
+- **Tuning (`tune`)**: GPU tuning currently supports `rms_norm`, `dropout`, and `fused_dropout_add`; other ops raise `NotImplementedError` until their launchers accept `config`.
+- **Norm Backward Determinism**: `rms_norm`, `layer_norm`, and `fused_add_norm` backward kernels accumulate `dW`/`dB` in `float32` via `tl.atomic_add`, which avoids race corruption but can exhibit nondeterministic floating-point rounding across runs.
+- **Unimplemented Stubs**: `paged.py`, `varlen.py`, `kv_update.py`, and `topk_topp.py` remain unimplemented placeholder stubs.
 
 ---
 

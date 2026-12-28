@@ -31,7 +31,7 @@ def _fused_add_rms_norm_fwd_kernel(
     HAS_WEIGHT: tl.constexpr,
 ):
     """Fused add + RMSNorm forward kernel."""
-    row_idx = tl.program_id(0)
+    row_idx = tl.program_id(0).to(tl.int64)
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < N
 
@@ -78,8 +78,15 @@ def _fused_add_rms_norm_bwd_kernel(
     HAS_WEIGHT: tl.constexpr,
     HAS_DRES_OUT: tl.constexpr,
 ):
-    """Single-pass backward for fused add + RMSNorm."""
-    row_idx = tl.program_id(0)
+    """Single-pass backward for fused add + RMSNorm.
+
+    Note:
+        ``dW`` is accumulated across ``grid=(M,)`` via ``tl.atomic_add`` in
+        ``float32`` (safe from race corruption; cast back to ``weight.dtype``
+        after kernel completion), so floating-point addition order is
+        nondeterministic across runs and may contend for large ``M``.
+    """
+    row_idx = tl.program_id(0).to(tl.int64)
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < N
 
@@ -137,7 +144,7 @@ def _fused_add_layer_norm_fwd_kernel(
     HAS_BIAS: tl.constexpr,
 ):
     """Fused add + LayerNorm forward kernel."""
-    row_idx = tl.program_id(0)
+    row_idx = tl.program_id(0).to(tl.int64)
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < N
 
@@ -193,8 +200,15 @@ def _fused_add_layer_norm_bwd_kernel(
     HAS_BIAS: tl.constexpr,
     HAS_DRES_OUT: tl.constexpr,
 ):
-    """Single-pass backward for fused add + LayerNorm."""
-    row_idx = tl.program_id(0)
+    """Single-pass backward for fused add + LayerNorm.
+
+    Note:
+        ``dW`` and ``dB`` are accumulated across ``grid=(M,)`` via
+        ``tl.atomic_add`` in ``float32`` (safe from race corruption; cast back
+        to parameter dtype after kernel completion), so floating-point addition
+        order is nondeterministic across runs and may contend for large ``M``.
+    """
+    row_idx = tl.program_id(0).to(tl.int64)
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < N
 
@@ -233,6 +247,9 @@ def _fused_add_layer_norm_bwd_kernel(
 
 # --- Python Launchers ---
 
+MAX_FUSED_ADD_NORM_COLS = 8192
+
+
 def fused_add_norm_fwd(
     x: torch.Tensor,
     residual: torch.Tensor,
@@ -241,12 +258,17 @@ def fused_add_norm_fwd(
     eps: float = 1e-6,
     norm_type: Literal["rms_norm", "layer_norm"] = "rms_norm",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None]:
-    """Launch Triton forward kernel for fused add + norm.
+    """Launch Triton forward kernel for fused add + norm (single-pass, supports N <= 8192).
 
     Returns:
         tuple (y, res_out, rstd, mean_or_None)
     """
     M, N = x.shape
+    if N > MAX_FUSED_ADD_NORM_COLS:
+        raise ValueError(
+            f"Triton fused_add_norm_fwd supports N <= {MAX_FUSED_ADD_NORM_COLS}, got N={N}. "
+            "Use stackkernels.torch.fused_add_norm for automatic PyTorch reference fallback."
+        )
     y = torch.empty_like(x)
     res_out = torch.empty_like(x)
     rstd = torch.empty((M,), dtype=torch.float32, device=x.device)
@@ -312,12 +334,17 @@ def fused_add_norm_bwd(
     eps: float = 1e-6,
     norm_type: Literal["rms_norm", "layer_norm"] = "rms_norm",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Launch single-pass Triton backward kernel for fused add + norm.
+    """Launch single-pass Triton backward kernel for fused add + norm (supports N <= 8192).
 
     Returns:
         tuple (dx, dresidual, dw, db)
     """
     M, N = res_out.shape
+    if N > MAX_FUSED_ADD_NORM_COLS:
+        raise ValueError(
+            f"Triton fused_add_norm_bwd supports N <= {MAX_FUSED_ADD_NORM_COLS}, got N={N}. "
+            "Use stackkernels.torch.fused_add_norm for automatic PyTorch reference fallback."
+        )
     dx = torch.empty_like(res_out)
     dresidual = torch.empty_like(res_out)
     dw = torch.zeros_like(weight, dtype=torch.float32) if weight is not None else None

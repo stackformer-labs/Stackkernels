@@ -21,82 +21,54 @@ OpenAI Triton is designed for Linux environments and does not provide native Win
 
 ---
 
-## 2. BF16 Unsupported on Compute Capability < sm80 (e.g. Tesla T4)
+## 2. BF16 on Tesla T4 / Pre-Ampere GPUs (`< sm80`)
 
-### Problem
-Running kernels with `torch.bfloat16` on NVIDIA Tesla T4 (sm75) results in a constraint rejection or runtime failure:
-```text
-Config rejected by constraint: Native BF16 requires compute capability >= sm80
+### Behavior in `v0.2.0`
+NVIDIA Turing GPUs (`sm75`, including Tesla T4) lack native hardware BF16 Tensor Core instructions. In `v0.2.0`, `should_use_triton()` **automatically returns `False`** for CUDA `torch.bfloat16` tensors on compute capability `< (8, 0)` and routes them to the PyTorch reference implementation.
+
+### Recommendation
+For native Triton speed on Tesla T4, cast inputs and model parameters to `torch.float16`:
+```python
+x = x.to(torch.float16)
 ```
-
-### Cause
-NVIDIA Turing GPUs (sm75, including Tesla T4 and RTX 2080) lack native hardware tensor core instructions for bfloat16. Native BF16 requires Ampere (sm80+) or newer.
-
-### Solution
-- Convert inputs to `torch.float16` or `torch.float32` when executing on Tesla T4 or Turing architectures:
-  ```python
-  x = x.to(torch.float16)
-  ```
-- If BF16 is required for parity tests, switch to the reference backend:
-  ```python
-  import stackkernels
-  stackkernels.options(backend="reference")
-  ```
 
 ---
 
-## 3. CUDA Out of Memory or Block Size Rejections
+## 3. Large Hidden Dimensions (`N > 8192`)
 
-### Problem
-The optimization layer rejects large block sizes with shared memory warnings:
-```text
-Shared memory requirement exceeds device limit with safety margin
-```
-
-### Cause
-StackKernels enforces a 10% safety margin on GPU shared memory to prevent hardware allocation failures. For wide hidden dimensions ($D > 8192$) or large attention sequence tiles, single-pass tiles may exceed SM limits.
-
-### Solution
-- Allow `pick()` to select chunked or multi-pass configurations automatically.
-- Check current allocations using `python -m stackkernels info`.
-- Reduce sequence chunk sizes ($S_q$ or $S_k$) or hidden dimension block sizes.
+- **`rms_norm`**: Supports `N > 8192` natively in Triton via a chunked loop (`SINGLE_PASS=False`).
+- **`layer_norm` and `fused_add_norm`**: Triton kernels are single-pass (`N <= 8192`); the PyTorch wrappers automatically route `N > 8192` to the PyTorch reference implementation (calling `_core` directly with `N > 8192` raises `ValueError`).
 
 ---
 
-## 4. PyTorch and Triton Version Mismatches
+## 4. `tune()` Raises `NotImplementedError`
 
-### Problem
-Import errors or kernel launch failures occur after upgrading PyTorch:
-```text
-RuntimeError: Triton compiler version mismatch or symbol not found
-```
+In `v0.2.0`, GPU `tune()` supports `rms_norm`, `dropout`, and `fused_dropout_add`. Other operators raise `NotImplementedError` listing the tunable ops instead of silently benchmarking `rms_norm`.
 
-### Cause
-PyTorch bundles or pairs with specific minor releases of Triton. Upgrading PyTorch independently of Triton can cause ABI mismatches.
+---
 
-### Solution
-Reinstall matching PyTorch and Triton versions specified in `pyproject.toml`:
+## 5. PyTorch and Triton Version Mismatches
+
+`triton>=2.3` is an optional peer dependency (`pip install "stackkernels[triton]"`) because PyTorch normally bundles its matching Triton version on Linux CUDA. If ABI mismatches occur after upgrading PyTorch:
 ```bash
-pip install "torch>=2.3,<3.0" "triton>=2.3"
+pip install --force-reinstall "torch>=2.3,<3.0"
 ```
-Check active versions using:
+Check active versions with:
 ```bash
 python -m stackkernels info
 ```
 
 ---
 
-## 5. Non-Contiguous Tensors in Custom Pipelines
+## 6. Dropout Warnings and CUDA Graphs
 
-### Problem
-Kernel launches fail or output gradients show unexpected strides.
+- Passing `Dropout(inplace=True)` emits a `UserWarning` because StackKernels executes out-of-place.
+- When using `dropout` or `fused_dropout_add` under CUDA Graphs, pass an explicit `seed` per step; omitting `seed` samples one on the host via `.item()`, which freezes during graph capture.
+- In `stackkernels.jax`, pass an explicit `key` whenever `training=True` and `0 < p < 1` (otherwise `ValueError` is raised).
 
-### Cause
-Custom operations or permuted views (such as `.transpose(1, 2)`) can produce non-contiguous memory layouts that Triton pointer arithmetic cannot traverse without stride adjustments.
+---
 
-### Solution
-StackKernels includes internal contiguous guards (`ensure_contiguous()`), but when interacting directly with low-level `_core` kernels, always call `.contiguous()` on input tensors before passing them:
-```python
-x = x.contiguous()
-```
+## 7. Non-Contiguous Tensors in Direct `_core` Calls
+
+Public `stackkernels.torch` wrappers automatically call `ensure_contiguous()`. When calling low-level `_core` launchers directly, call `.contiguous()` on input tensors first.
 

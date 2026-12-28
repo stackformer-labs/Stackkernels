@@ -20,6 +20,15 @@ from stackkernels._opt.heuristics._util import determine_num_warps
 
 
 @triton.jit
+def _stable_tanh(k):
+    """Numerically stable tanh without exp(2*k) overflow for large |k|."""
+    abs_k = tl.abs(k)
+    e = tl.exp(-2.0 * abs_k)
+    t_abs = (1.0 - e) / (1.0 + e)
+    return tl.where(k >= 0.0, t_abs, -t_abs)
+
+
+@triton.jit
 def _elementwise_fwd_kernel(
     X_ptr,
     Y_ptr,
@@ -28,7 +37,7 @@ def _elementwise_fwd_kernel(
     BLOCK_SIZE: tl.constexpr,
     ACT_TYPE: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
@@ -42,8 +51,7 @@ def _elementwise_fwd_kernel(
     elif ACT_TYPE == 1:
         # gelu tanh: 0.5 * x * (1 + tanh(sqrt(2/pi) * (x + 0.044715 * x^3)))
         k = 0.79788456 * (x + 0.044715 * x * x * x)
-        exp_2k = tl.exp(2.0 * k)
-        t = (exp_2k - 1.0) / (exp_2k + 1.0)
+        t = _stable_tanh(k)
         y = 0.5 * x * (1.0 + t)
     elif ACT_TYPE == 2:
         # silu: x * sigmoid(x)
@@ -72,7 +80,7 @@ def _elementwise_bwd_kernel(
     BLOCK_SIZE: tl.constexpr,
     ACT_TYPE: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
@@ -90,10 +98,10 @@ def _elementwise_bwd_kernel(
     elif ACT_TYPE == 1:
         # d/dx[gelu_tanh]
         k = 0.79788456 * (x + 0.044715 * x * x * x)
-        exp_2k = tl.exp(2.0 * k)
-        t = (exp_2k - 1.0) / (exp_2k + 1.0)
+        t = _stable_tanh(k)
         dk = 0.79788456 * (1.0 + 3.0 * 0.044715 * x * x)
-        grad = 0.5 * (1.0 + t) + 0.5 * x * (1.0 - t * t) * dk
+        sech2_term = tl.where(tl.abs(k) > 20.0, 0.0, 0.5 * x * (1.0 - t * t) * dk)
+        grad = 0.5 * (1.0 + t) + sech2_term
     elif ACT_TYPE == 2:
         # d/dx[silu] = s * (1 + x * (1 - s))
         s = 1.0 / (1.0 + tl.exp(-x))

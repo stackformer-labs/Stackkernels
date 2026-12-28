@@ -1,4 +1,4 @@
-"""Reusable buffers for attention: LSE, backward delta, and Split-KV partials."""
+"""Reusable buffers for attention: LSE and backward delta."""
 
 import torch
 
@@ -23,30 +23,7 @@ def allocate_delta_buffer(
     return torch.empty((batch_size, num_heads, seqlen), dtype=torch.float32, device=device)
 
 
-def allocate_split_kv_buffers(
-    batch_size: int,
-    num_heads: int,
-    split_kv: int,
-    head_dim: int,
-    device: torch.device,
-    dtype: torch.dtype = torch.float32,
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Allocate intermediate buffers for FlashDecode split-KV reduction.
-
-    Returns:
-        tuple (partial_out: (B, H, split_kv, D), partial_lse: (B, H, split_kv))
-    """
-    partial_out = torch.empty(
-        (batch_size, num_heads, split_kv, head_dim), dtype=dtype, device=device
-    )
-    partial_lse = torch.empty(
-        (batch_size, num_heads, split_kv), dtype=torch.float32, device=device
-    )
-    return partial_out, partial_lse
-
-
 __all__ = [
     "allocate_lse_buffer",
     "allocate_delta_buffer",
-    "allocate_split_kv_buffers",
 ]

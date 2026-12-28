@@ -8,7 +8,7 @@ This guide explains how to use StackKernels loss functions—including standalon
 
 In autoregressive language modeling, calculating cross-entropy loss over large vocabularies ($V = 32{,}000$ to $128{,}000+$) is typically the most memory-intensive step of the backward pass. Standard PyTorch computes full logits through matrix multiplication ($Z = X W^T$), writes the entire $B \times S \times V$ tensor to global GPU memory, and reads it back during softmax and loss evaluation. 
 
-`cross_entropy` implements an online softmax algorithm that accumulates log-sum-exp in a single streaming pass. `fused_linear_cross_entropy` fuses the linear projection GEMM and the online cross-entropy reduction directly into a tiled kernel, computing loss and gradients without ever allocating the full logit matrix in global memory. This replaces the LM head and loss calculation in Stackformer and other transformer training pipelines.
+`cross_entropy` implements an online-softmax Triton kernel that computes log-sum-exp in a streaming pass over vocabulary blocks. `fused_linear_cross_entropy` **chunks over the token dimension** using `torch.matmul` and runs Triton online-softmax cross-entropy per chunk (it is **not** a single fused SRAM GEMM kernel). That still avoids materializing the full `(B * S, V)` logits matrix in global memory—often the single largest VRAM savings on a 16 GB Tesla T4—while accumulating `dweight` and `dbias` in `float32` across chunks.
 
 ---
 
@@ -71,8 +71,8 @@ class FusedLinearCrossEntropyLoss(nn.Module):
 
 ## 4. Forward and Backward Status
 
-- **Forward**: Fully implemented in Triton. Uses the online softmax algorithm to compute the log-sum-exp (LSE) vector and target log-probabilities on the fly.
-- **Backward**: Custom autograd function (`CrossEntropyFunction` and `FusedLinearCrossEntropyFunction`). In `fused_linear_cross_entropy`, the backward pass computes gradients for hidden states $x$, embedding weights $W$, and optional bias $b$ without allocating intermediate full logit tensors.
+- **Forward**: Triton online-softmax CE for `cross_entropy`; chunked `torch.matmul` + Triton online-softmax CE for `fused_linear_cross_entropy` (default `chunk_size=512`).
+- **Backward**: Custom autograd functions (`CrossEntropyFunction` and `FusedLinearCrossEntropyFunction`) with **no `.item()` CPU-GPU syncs** (for `"mean"`, scalar `grad_output` is scaled by `1 / n_valid` on-device). `_cross_entropy_bwd_kernel` handles both scalar (`"mean"` / `"sum"`) and per-token (`"none"`) gradients safely via `IS_SCALAR_GRAD` and `stride_dloss`. `fused_linear_cross_entropy_bwd` accumulates `dweight` and `dbias` in `float32` across chunks before casting back to parameter dtypes.
 
 ---
 
@@ -140,8 +140,10 @@ For a sequence of 4096 tokens and a vocabulary of 32,000 in FP16, `logits` alone
 
 ## 8. Validation Status on T4 and Limitations
 
-- **Tesla T4 (sm75)**: Fully validated in fp16 and fp32. Verified with `ignore_index = -100`, positive label smoothing, and reduction modes (`mean`, `sum`, `none`).
+- **Tesla T4 (`sm75`)**: Use `torch.float16` or `torch.float32` for native Triton execution. `torch.bfloat16` automatically falls back to PyTorch reference on `< sm80`.
+- **When to use**: Prefer `fused_linear_cross_entropy` whenever `(B * S) * V * elem_bytes` threatens GPU VRAM (e.g., `M=2048, V=32000–64000` on a 16 GB T4).
 - **Known Limitations**:
-    - BF16 on sm75 falls back to reference code.
-    - Fused linear cross-entropy requires the hidden dimension $K$ and vocabulary size $V$ to be multiples of 16 for optimal memory alignment.
+    - `fused_linear_cross_entropy` uses chunked `torch.matmul` + Triton CE rather than a single fused GEMM kernel.
+    - `tune()` does not yet accept `config` dicts for `cross_entropy` or `fused_linear_ce` (raises `NotImplementedError`).
+    - GPU regression tests in `tests/test_audit_regressions.py` should be re-run on CUDA before release tagging.
 

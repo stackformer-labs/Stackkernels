@@ -121,7 +121,11 @@ In standard PyTorch, `F.silu` allocates an intermediate tensor before the multip
 
 ## 8. Validation Status on T4 and Limitations
 
-- **Tesla T4 (sm75)**: Fully validated in fp16 and fp32. Confirmed zero regression on forward and backward gradients across all GLU variants and elementwise activations.
+- **Tesla T4 (`sm75`)**: Use `torch.float16` or `torch.float32` for native Triton execution; `torch.bfloat16` automatically falls back to PyTorch reference.
+- **When to use**: Prefer `swiglu` / `geglu` / `reglu` over separate eager activation + multiply ops to fuse two HBM passes into one.
+- **Numerically Stable `gelu_tanh`**: `v0.2.0` uses a stable pure-Triton `tanh` formulation in elementwise and GLU forward/backward kernels (no `exp(2k)` overflow/NaN for `|x| >= 10.1`).
+- **Shape Validation**: `glu_fwd` validates `gate.shape == up.shape` (and `glu_bwd` also checks `dy.shape == gate.shape`).
 - **Known Limitations**:
-    - BF16 requires compute capability 8.0 or newer.
+    - `tune()` does not yet accept `config` dicts for activation/GLU ops (raises `NotImplementedError`).
+    - GPU regression tests in `tests/test_audit_regressions.py` should be re-run on CUDA before release tagging.
 

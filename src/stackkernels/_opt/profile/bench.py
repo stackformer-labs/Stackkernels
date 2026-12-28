@@ -31,35 +31,76 @@ def get_l2_cache_tensor(size_mb: int = 40, device: torch.device | str = "cuda") 
         return None
 
 
+def _resolve_cuda_device(
+    args: tuple[Any, ...],
+    kwargs: dict[str, Any],
+    device: torch.device | str | int | None,
+) -> torch.device | None:
+    """Resolve target CUDA device for benchmarking, or None for CPU timing."""
+    try:
+        cuda_available = bool(torch.cuda.is_available())
+    except Exception:
+        return None
+
+    if device is not None:
+        dev = torch.device(device)
+        if dev.type != "cuda" or not cuda_available:
+            return None
+        if dev.index is None:
+            return torch.device("cuda", torch.cuda.current_device())
+        return dev
+
+    if not cuda_available:
+        return None
+
+    tensors = [arg for arg in (*args, *kwargs.values()) if isinstance(arg, torch.Tensor)]
+    if tensors:
+        for tensor in tensors:
+            if tensor.is_cuda:
+                return tensor.device
+        return None
+
+    # Zero-arg or non-tensor-arg callables (e.g. lambdas wrapping GPU ops)
+    # must synchronize on the current CUDA device instead of timing launch overhead.
+    return torch.device("cuda", torch.cuda.current_device())
+
+
 def bench_fn(
     fn: Callable[..., Any],
     *args: Any,
     warmup: int = 20,
     iters: int = 50,
     l2_flush: bool = True,
+    device: torch.device | str | int | None = None,
     **kwargs: Any,
 ) -> BenchResult:
-    """Measure execution latency with warmups, CUDA events, and L2 cache flushing."""
-    is_cuda = False
-    try:
-        is_cuda = torch.cuda.is_available() and any(
-            isinstance(arg, torch.Tensor) and arg.is_cuda for arg in args
-        )
-    except Exception:
-        is_cuda = False
+    """Measure execution latency with warmups, CUDA events, and L2 cache flushing.
+
+    Args:
+        fn: Callable to benchmark.
+        *args: Positional arguments forwarded to ``fn``.
+        warmup: Number of unmeasured warmup calls.
+        iters: Number of measured iterations.
+        l2_flush: Whether to flush L2 cache between CUDA iterations.
+        device: Optional explicit target device (``"cpu"``, ``"cuda"``, ``torch.device``,
+            or CUDA index). If omitted, inferred from tensor arguments, or the current
+            CUDA device for zero-arg/non-tensor callables when CUDA is available.
+        **kwargs: Keyword arguments forwarded to ``fn``.
+    """
+    cuda_device = _resolve_cuda_device(args, kwargs, device)
+    is_cuda = cuda_device is not None
 
     # 1. Warmup
     for _ in range(warmup):
         fn(*args, **kwargs)
     if is_cuda:
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(cuda_device)
 
     # 2. Timing
     times_ms: list[float] = []
 
     if is_cuda:
-        device = args[0].device
-        l2_tensor = get_l2_cache_tensor(40, device) if l2_flush else None
+        l2_tensor = get_l2_cache_tensor(40, cuda_device) if l2_flush else None
 
         start_events = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
         end_events = [torch.cuda.Event(enable_timing=True) for _ in range(iters)]
@@ -71,7 +112,7 @@ def bench_fn(
             fn(*args, **kwargs)
             end_events[i].record()
 
-        torch.cuda.synchronize()
+        torch.cuda.synchronize(cuda_device)
         times_ms = [s.elapsed_time(e) for s, e in zip(start_events, end_events)]
     else:
         for _ in range(iters):

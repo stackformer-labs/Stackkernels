@@ -11,7 +11,7 @@ from stackkernels._core.loss.fused_linear_ce import (
     fused_linear_cross_entropy_fwd,
 )
 from stackkernels.torch._dispatch import should_use_triton
-from stackkernels.torch._utils import ensure_contiguous, flatten_to_2d, unflatten_from_2d
+from stackkernels.torch._utils import ensure_contiguous
 
 
 class CrossEntropyFunction(torch.autograd.Function):
@@ -43,8 +43,6 @@ class CrossEntropyFunction(torch.autograd.Function):
         target_1d = target_contig.reshape(-1)
 
         valid_mask = target_1d != ignore_index
-        n_valid = int(valid_mask.sum().clamp(min=1).item())
-        ctx.n_valid = n_valid
 
         if use_triton:
             loss_1d, lse_1d = cross_entropy_fwd(
@@ -53,7 +51,6 @@ class CrossEntropyFunction(torch.autograd.Function):
                 ignore_index=ignore_index,
                 label_smoothing=label_smoothing,
             )
-            ctx.save_for_backward(logits_2d, target_1d, lse_1d)
         else:
             logits_f32 = logits_2d.float()
             lse_1d = torch.logsumexp(logits_f32, dim=-1)
@@ -68,26 +65,34 @@ class CrossEntropyFunction(torch.autograd.Function):
                 loss_1d = nll
 
             loss_1d = torch.where(valid_mask, loss_1d, torch.zeros_like(loss_1d))
-            ctx.save_for_backward(logits_2d, target_1d, lse_1d)
 
         if reduction == "mean":
-            return loss_1d.sum() / n_valid
+            n_valid_t = valid_mask.sum().clamp(min=1)
+            ctx.save_for_backward(logits_2d, target_1d, lse_1d, n_valid_t)
+            return loss_1d.sum() / n_valid_t.to(loss_1d.dtype)
         elif reduction == "sum":
+            ctx.save_for_backward(logits_2d, target_1d, lse_1d)
             return loss_1d.sum()
         else:
+            ctx.save_for_backward(logits_2d, target_1d, lse_1d)
             return loss_1d.reshape(target.shape)
 
     @staticmethod
     def backward(
         ctx: Any, grad_output: torch.Tensor
     ) -> tuple[torch.Tensor, None, None, None, None]:
-        logits_2d, target_1d, lse_1d = ctx.saved_tensors
         grad_contig = ensure_contiguous(grad_output)
-        scale_grad = (1.0 / ctx.n_valid) if ctx.reduction == "mean" else 1.0
+        if ctx.reduction == "mean":
+            logits_2d, target_1d, lse_1d, n_valid_t = ctx.saved_tensors
+            grad_for_bwd = grad_contig.float() / n_valid_t.float()
+        else:
+            logits_2d, target_1d, lse_1d = ctx.saved_tensors
+            grad_for_bwd = grad_contig
+        scale_grad = 1.0
 
         if ctx.use_triton:
             dlogits_2d = cross_entropy_bwd(
-                grad_contig,
+                grad_for_bwd,
                 logits_2d,
                 target_1d,
                 lse_1d,
@@ -107,10 +112,10 @@ class CrossEntropyFunction(torch.autograd.Function):
                 q = torch.where(is_target, 1.0, 0.0)
 
             dz = torch.where(valid, p - q, torch.zeros_like(p))
-            if grad_contig.dim() > 0 and grad_contig.numel() > 1:
-                dy = grad_contig.reshape(-1, 1).float() * scale_grad
+            if grad_for_bwd.dim() > 0 and grad_for_bwd.numel() > 1:
+                dy = grad_for_bwd.reshape(-1, 1).float() * scale_grad
             else:
-                dy = grad_contig.float() * scale_grad
+                dy = grad_for_bwd.float() * scale_grad
             dlogits_2d = (dz * dy).to(ctx.orig_dtype)
 
         return (
@@ -219,8 +224,6 @@ class FusedLinearCrossEntropyFunction(torch.autograd.Function):
         t_1d = t_contig.reshape(-1)
 
         valid_mask = t_1d != ignore_index
-        n_valid = int(valid_mask.sum().clamp(min=1).item())
-        ctx.n_valid = n_valid
 
         if use_triton:
             loss_1d, lse_1d = fused_linear_cross_entropy_fwd(
@@ -231,7 +234,6 @@ class FusedLinearCrossEntropyFunction(torch.autograd.Function):
                 ignore_index=ignore_index,
                 label_smoothing=label_smoothing,
             )
-            ctx.save_for_backward(x_2d, w_contig, t_1d, lse_1d, b_contig)
         else:
             logits_2d = torch.matmul(x_2d.float(), w_contig.t().float())
             if b_contig is not None:
@@ -249,26 +251,34 @@ class FusedLinearCrossEntropyFunction(torch.autograd.Function):
                 loss_1d = nll
 
             loss_1d = torch.where(valid_mask, loss_1d, torch.zeros_like(loss_1d))
-            ctx.save_for_backward(x_2d, w_contig, t_1d, lse_1d, b_contig)
 
         if reduction == "mean":
-            return loss_1d.sum() / n_valid
+            n_valid_t = valid_mask.sum().clamp(min=1)
+            ctx.save_for_backward(x_2d, w_contig, t_1d, lse_1d, b_contig, n_valid_t)
+            return loss_1d.sum() / n_valid_t.to(loss_1d.dtype)
         elif reduction == "sum":
+            ctx.save_for_backward(x_2d, w_contig, t_1d, lse_1d, b_contig)
             return loss_1d.sum()
         else:
+            ctx.save_for_backward(x_2d, w_contig, t_1d, lse_1d, b_contig)
             return loss_1d.reshape(target.shape)
 
     @staticmethod
     def backward(
         ctx: Any, grad_output: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor, None, torch.Tensor | None, None, None, None]:
-        x_2d, w_contig, t_1d, lse_1d, b_contig = ctx.saved_tensors
         grad_contig = ensure_contiguous(grad_output)
-        scale_grad = (1.0 / ctx.n_valid) if ctx.reduction == "mean" else 1.0
+        if ctx.reduction == "mean":
+            x_2d, w_contig, t_1d, lse_1d, b_contig, n_valid_t = ctx.saved_tensors
+            grad_for_bwd = grad_contig.float() / n_valid_t.float()
+        else:
+            x_2d, w_contig, t_1d, lse_1d, b_contig = ctx.saved_tensors
+            grad_for_bwd = grad_contig
+        scale_grad = 1.0
 
         if ctx.use_triton:
             dx_2d, dw, db = fused_linear_cross_entropy_bwd(
-                grad_contig,
+                grad_for_bwd,
                 x_2d,
                 w_contig,
                 t_1d,
@@ -294,10 +304,10 @@ class FusedLinearCrossEntropyFunction(torch.autograd.Function):
                 q = torch.where(is_target, 1.0, 0.0)
 
             dz = torch.where(valid, p - q, torch.zeros_like(p))
-            if grad_contig.dim() > 0 and grad_contig.numel() > 1:
-                dy = grad_contig.reshape(-1, 1).float() * scale_grad
+            if grad_for_bwd.dim() > 0 and grad_for_bwd.numel() > 1:
+                dy = grad_for_bwd.reshape(-1, 1).float() * scale_grad
             else:
-                dy = grad_contig.float() * scale_grad
+                dy = grad_for_bwd.float() * scale_grad
             dz = dz * dy
 
             dx_2d = torch.matmul(dz.to(w_contig.dtype), w_contig)
@@ -383,62 +393,6 @@ class FusedLinearCrossEntropyLoss(nn.Module):
             label_smoothing=self.label_smoothing,
             reduction=self.reduction,
         )
-
-
-# Register torch.library.custom_op if available
-try:
-
-    @torch.library.custom_op("stackkernels::cross_entropy_op", mutates_args=())
-    def _cross_entropy_op(
-        logits: torch.Tensor,
-        target: torch.Tensor,
-        ignore_index: int,
-        label_smoothing: float,
-        reduction: str,
-    ) -> torch.Tensor:
-        return cross_entropy(logits, target, ignore_index, label_smoothing, reduction)
-
-    @_cross_entropy_op.register_fake
-    def _cross_entropy_op_fake(
-        logits: torch.Tensor,
-        target: torch.Tensor,
-        ignore_index: int,
-        label_smoothing: float,
-        reduction: str,
-    ) -> torch.Tensor:
-        if reduction == "none":
-            return torch.empty(target.shape, dtype=logits.dtype, device=logits.device)
-        return torch.empty((), dtype=logits.dtype, device=logits.device)
-
-    @torch.library.custom_op("stackkernels::fused_linear_ce_op", mutates_args=())
-    def _fused_linear_ce_op(
-        x: torch.Tensor,
-        weight: torch.Tensor,
-        target: torch.Tensor,
-        bias: torch.Tensor | None,
-        ignore_index: int,
-        label_smoothing: float,
-        reduction: str,
-    ) -> torch.Tensor:
-        return fused_linear_cross_entropy(
-            x, weight, target, bias, ignore_index, label_smoothing, reduction
-        )
-
-    @_fused_linear_ce_op.register_fake
-    def _fused_linear_ce_op_fake(
-        x: torch.Tensor,
-        weight: torch.Tensor,
-        target: torch.Tensor,
-        bias: torch.Tensor | None,
-        ignore_index: int,
-        label_smoothing: float,
-        reduction: str,
-    ) -> torch.Tensor:
-        if reduction == "none":
-            return torch.empty(target.shape, dtype=x.dtype, device=x.device)
-        return torch.empty((), dtype=x.dtype, device=x.device)
-except Exception:
-    pass
 
 
 __all__ = [

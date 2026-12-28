@@ -20,7 +20,10 @@ def dropout(
         x: Input array of any shape.
         p: Probability of an element to be zeroed. Default: 0.5.
         training: Apply dropout if True; returns x directly if False. Default: True.
-        key: JAX PRNGKey or integer seed.
+        key: JAX PRNGKey or integer seed. Required when ``training=True`` and ``0 < p < 1``.
+
+    Raises:
+        ValueError: If ``key`` is ``None`` while ``training=True`` and ``0 < p < 1``.
 
     Returns:
         Array with dropout applied.
@@ -35,7 +38,10 @@ def dropout(
         return jnp.zeros_like(x)
 
     if key is None:
-        sub_key = jax.random.PRNGKey(0)
+        raise ValueError(
+            "An explicit JAX PRNG key or integer seed is required when training=True "
+            "and 0 < p < 1."
+        )
     elif isinstance(key, int):
         sub_key = jax.random.PRNGKey(key)
     else:
@@ -80,7 +86,10 @@ def fused_dropout_add(
         residual: Residual array matching shape of x.
         p: Probability of an element to be zeroed. Default: 0.5.
         training: Apply dropout if True; returns x + residual if False. Default: True.
-        key: JAX PRNGKey or integer seed.
+        key: JAX PRNGKey or integer seed. Required when ``training=True`` and ``0 < p < 1``.
+
+    Raises:
+        ValueError: If ``key`` is ``None`` while ``training=True`` and ``0 < p < 1``.
 
     Returns:
         dropout(x) + residual
@@ -95,7 +104,10 @@ def fused_dropout_add(
         return residual
 
     if key is None:
-        sub_key = jax.random.PRNGKey(0)
+        raise ValueError(
+            "An explicit JAX PRNG key or integer seed is required when training=True "
+            "and 0 < p < 1."
+        )
     elif isinstance(key, int):
         sub_key = jax.random.PRNGKey(key)
     else:

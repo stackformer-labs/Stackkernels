@@ -313,27 +313,6 @@ def sigmoid(x: torch.Tensor) -> torch.Tensor:
     return ElementwiseFunction.apply(x, "sigmoid", "none", 0.0)
 
 
-# Custom ops registration for torch.compile
-try:
-    @torch.library.custom_op("stackkernels::glu_op", mutates_args=())
-    def _glu_op(gate: torch.Tensor, up: torch.Tensor, act: str) -> torch.Tensor:
-        return GLUFunction.apply(gate, up, act)
-
-    @_glu_op.register_fake
-    def _glu_op_fake(gate: torch.Tensor, up: torch.Tensor, act: str) -> torch.Tensor:
-        return torch.empty_like(gate)
-
-    @torch.library.custom_op("stackkernels::elementwise_op", mutates_args=())
-    def _elementwise_op(x: torch.Tensor, act: str, approximate: str, alpha: float) -> torch.Tensor:
-        return ElementwiseFunction.apply(x, act, approximate, alpha)
-
-    @_elementwise_op.register_fake
-    def _elementwise_op_fake(x: torch.Tensor, act: str, approximate: str, alpha: float) -> torch.Tensor:
-        return torch.empty_like(x)
-except Exception:
-    pass
-
-
 __all__ = [
     "swiglu",
     "geglu",

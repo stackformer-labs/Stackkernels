@@ -14,9 +14,8 @@ def test_measured_peaks_uncalibrated():
 
 def test_calibrate_device_cpu():
     res = calibrate_device(CPU_PROFILE, force=True)
-    assert res["calibrated"] is True
-    assert res["bandwidth_gbps"] > 0.0
-
-    peaks = measured_peaks(CPU_PROFILE)
-    assert peaks["calibrated"] is True
+    assert res["calibrated"] is False
+    assert res["bandwidth_gbps"] is None
+    assert res["tflops_fp16"] is None
+    assert res["tflops_fp32"] is None
 

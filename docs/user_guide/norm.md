@@ -72,10 +72,12 @@ class LayerNorm(nn.Module):
 
 ## 3. Supported Dtypes, Shapes, and Devices
 
-- **Dtypes**: `torch.float16`, `torch.float32`, and `torch.bfloat16` (BF16 requires compute capability sm80+).
-- **Shapes**: Arbitrary batch and sequence dimensions `(*, D)`. Hidden dimension $D$ supports single-pass reductions up to 8192.
+- **Dtypes**: `torch.float16`, `torch.float32`, and `torch.bfloat16` (native Triton requires `sm80+`; `< sm80` automatically falls back to PyTorch reference).
+- **Shapes**: Arbitrary batch and sequence dimensions `(*, D)`.
+  - `rms_norm`: Supports any hidden dimension `D` in Triton (single-pass when `BLOCK_SIZE >= D`, chunked loop when `D > BLOCK_SIZE`, including `D > 8192`).
+  - `layer_norm` / `fused_add_norm`: Triton single-pass for `D <= 8192`; wider rows automatically fall back to PyTorch reference.
 - **Devices**: CUDA GPUs via Triton kernels; CPU via pure PyTorch reference fallback.
-- **Fallback Trigger**: Executing on CPU or setting `stackkernels.options(backend="reference")` triggers the pure PyTorch reference path.
+- **Fallback Trigger**: Executing on CPU, `bfloat16` on `< sm80`, `layer_norm`/`fused_add_norm` with `D > 8192`, or `stackkernels.options(backend="reference")`.
 
 ---
 
@@ -142,8 +144,11 @@ StackKernels eliminates intermediate tensor allocations and keeps reduction accu
 
 ## 8. Validation Status on T4 and Limitations
 
-- **Tesla T4 (sm75)**: Fully validated in fp16 and fp32. Verified numerical consistency against PyTorch references across sequence lengths from 64 to 8192.
+- **Tesla T4 (`sm75`)**: Use `torch.float16` or `torch.float32` for native Triton kernels; `torch.bfloat16` automatically falls back to PyTorch reference.
+- **When to use**: Prefer `rms_norm` / `fused_add_norm` over separate eager PyTorch ops to cut memory-bandwidth round-trips in pre-/post-norm transformer blocks.
 - **Known Limitations**:
-    - BF16 cannot run natively on Tesla T4 due to hardware lack of bfloat16 tensor instructions; attempting BF16 on sm75 routes to reference fallback.
-    - Hidden dimensions $D > 8192$ require multi-pass row tiling.
+    - Backward `dW` / `dB` accumulate in `float32` via `tl.atomic_add` across rows (safe from race corruption, but floating-point rounding order is nondeterministic across runs).
+    - `layer_norm` and `fused_add_norm` fall back to PyTorch reference when `D > 8192`.
+    - Only `rms_norm` currently supports `tune()` (`layer_norm` and `fused_add_norm` raise `NotImplementedError`).
+    - GPU regression tests in `tests/test_audit_regressions.py` should be re-run on CUDA before release tagging.
 

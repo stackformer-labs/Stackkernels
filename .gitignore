@@ -13,5 +13,6 @@ benchmarks/results/*.png
 benchmarks/results/*.json
 !benchmarks/results/.gitkeep
 Notebooks/*
+local_benchmarks/
 site/
 .vscode/

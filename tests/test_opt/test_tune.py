@@ -8,7 +8,7 @@ from tests.fixtures.profiles import A100_PROFILE, CPU_PROFILE, T4_PROFILE
 
 def test_get_kernel_rev():
     """Verify KERNEL_REV integer is retrieved from _core kernel modules."""
-    assert get_kernel_rev("rms_norm") == 1
+    assert get_kernel_rev("rms_norm") == 2
     assert get_kernel_rev("layer_norm") == 1
     assert get_kernel_rev("flash_fwd") == 1
     assert get_kernel_rev("nonexistent_op") == 1

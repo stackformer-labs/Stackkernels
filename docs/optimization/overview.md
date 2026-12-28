@@ -18,7 +18,7 @@ An improper block size can cause register spills to slow local memory, exhaust s
 
 ## Level 1: Automatic Heuristics (Zero Configuration)
 
-By default, every call to `stackkernels.torch` or `stackkernels.jax` resolves its execution configuration automatically. You do not need to pass configurations or launch autotuning scripts:
+By default, every call to `stackkernels.torch` resolves its execution configuration automatically (and `stackkernels.jax` uses pure JAX reference code without `_opt`):
 
 ```python
 from stackkernels.torch import rms_norm
@@ -49,7 +49,7 @@ Overrides take highest precedence in the resolution pipeline and are executed di
 
 ## Level 3: Offline Autotuning (`sk.tune`)
 
-For production training runs on fixed model architectures and dedicated GPU clusters, you can run offline autotuning to measure achieved execution speeds across candidate configurations and persist the best configuration to disk:
+For production training runs on fixed shapes, you can run offline autotuning for supported operators (`rms_norm`, `dropout`, `fused_dropout_add`; other ops raise `NotImplementedError` in `v0.2.0`):
 
 ```python
 from stackkernels._opt import tune

@@ -2,6 +2,7 @@
 
 import json
 import os
+import warnings
 from pathlib import Path
 from typing import Any
 
@@ -25,8 +26,12 @@ def _load_all_calibrations() -> dict[str, dict[str, Any]]:
                 data = json.load(f)
                 if isinstance(data, dict):
                     return data
-        except Exception:
-            pass
+        except (json.JSONDecodeError, OSError, ValueError) as exc:
+            warnings.warn(
+                f"Failed to load calibration cache from {path}: {exc}",
+                RuntimeWarning,
+                stacklevel=2,
+            )
     return {}
 
 
@@ -38,8 +43,12 @@ def _save_calibration(fingerprint: str, data: dict[str, Any]) -> None:
         all_cal[fingerprint] = data
         with open(path, "w", encoding="utf-8") as f:
             json.dump(all_cal, f, indent=2)
-    except Exception:
-        pass
+    except OSError as exc:
+        warnings.warn(
+            f"Failed to save calibration cache to {path}: {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
 
 
 def measured_peaks(profile: DeviceProfile | None = None) -> dict[str, float]:
@@ -66,8 +75,12 @@ def measured_peaks(profile: DeviceProfile | None = None) -> dict[str, float]:
     }
 
 
-def calibrate_device(profile: DeviceProfile | None = None, force: bool = False) -> dict[str, float]:
-    """Measure achieved peak bandwidth and matmul throughput on device."""
+def calibrate_device(profile: DeviceProfile | None = None, force: bool = False) -> dict[str, float | bool | None]:
+    """Measure achieved peak bandwidth and matmul throughput on CUDA devices.
+
+    On CPU or when CUDA is unavailable, returns ``calibrated=False`` with
+    ``None`` peak values instead of fabricated constants.
+    """
     prof = profile or get_device_profile()
     fp = prof.fingerprint()
 
@@ -77,15 +90,12 @@ def calibrate_device(profile: DeviceProfile | None = None, force: bool = False) 
             return dict(all_cal[fp])
 
     if not is_gpu_available() or not prof.is_cuda:
-        # CPU calibration fallback
-        result = {
-            "bandwidth_gbps": 35.0,
-            "tflops_fp16": 0.0,
-            "tflops_fp32": 1.5,
-            "calibrated": True,
+        return {
+            "bandwidth_gbps": None,
+            "tflops_fp16": None,
+            "tflops_fp32": None,
+            "calibrated": False,
         }
-        _save_calibration(fp, result)
-        return result
 
     try:
         import torch
@@ -171,8 +181,12 @@ def calibrate_device(profile: DeviceProfile | None = None, force: bool = False) 
         _save_calibration(fp, result)
         return result
 
-    except Exception:
-        # Fallback to default
+    except Exception as exc:
+        warnings.warn(
+            f"Device calibration failed for '{fp}': {exc}",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         return measured_peaks(prof)
 
 

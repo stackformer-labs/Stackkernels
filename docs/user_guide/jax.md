@@ -1,50 +1,50 @@
-# JAX User Guide and PyTorch Parity
+# JAX User Guide (Pure JAX Reference)
 
-This guide explains how to use StackKernels within JAX pipelines, detailing functional operator parity, automatic differentiation with `custom_vjp`, and differences from the PyTorch frontend.
+This guide explains how to use `stackkernels.jax` in `v0.2.0`.
+
+> **Important (`v0.2.0`):** `stackkernels.jax` currently uses **pure JAX reference implementations** (`src/stackkernels/_reference/jax/`) with `jax.custom_vjp` where defined. It does **not** invoke Triton kernels.
 
 ---
 
-## 1. Overview of the JAX Frontend
+## 1. Overview
 
-The `stackkernels.jax` package provides functionally pure implementations of StackKernels operations. Unlike PyTorch, which provides stateful `nn.Module` classes and autograd functions, the JAX frontend is strictly functional:
+Unlike `stackkernels.torch` (which provides stateful `nn.Module` wrappers and Triton CUDA kernels), `stackkernels.jax` is strictly functional:
 
-- Functions operate on immutable `jax.Array` objects.
-- Gradients are defined through `jax.custom_vjp`, enabling seamless composition with `jax.grad`, `jax.value_and_grad`, `jax.jit`, and `jax.vmap`.
-- Hardware GPU launches route via `jax.triton_call`, while CPU environments use pure JAX primitives.
+- Operates on immutable `jax.Array` objects.
+- Composes cleanly with `jax.grad`, `jax.value_and_grad`, `jax.jit`, and `jax.vmap`.
+- Matches PyTorch API shapes and reference semantics for cross-framework testing and JAX experiments.
 
 ---
 
 ## 2. API Parity with PyTorch
 
-Every operation available in `stackkernels.torch` has a direct functional equivalent in `stackkernels.jax`:
-
 | Operation Family | JAX Function | PyTorch Equivalent | Gradient Support |
 |:---|:---|:---|:---:|
 | **Normalization** | `rms_norm(x, weight=None, eps=1e-6)` | `rms_norm` | Yes (`custom_vjp`) |
 | | `layer_norm(x, weight=None, bias=None, eps=1e-5)` | `layer_norm` | Yes (`custom_vjp`) |
-| | `fused_add_norm(x, res, weight=None, bias=None, eps=1e-6, norm_type="rms_norm")` | `fused_add_norm` | Yes (`custom_vjp`) |
-| **Gated Activations** | `swiglu(gate, up)` | `swiglu` | Yes (`custom_vjp`) |
-| | `geglu(gate, up, approximate=False)` | `geglu` | Yes (`custom_vjp`) |
-| | `reglu(gate, up)` | `reglu` | Yes (`custom_vjp`) |
-| | `glu(gate, up, act="silu")` | `glu` | Yes (`custom_vjp`) |
-| **Elementwise** | `gelu`, `silu`, `relu`, `leaky_relu`, `sigmoid` | Same | Yes (`custom_vjp`) |
-| **Positional** | `apply_rope(q, k=None, cos=None, sin=None, start_pos=0)` | `apply_rope` | Yes (`custom_vjp`) |
+| | `fused_add_norm(x, res, weight=None, bias=None, eps=1e-6, norm_type="rms_norm")` | `fused_add_norm` | Yes (JAX autodiff) |
+| **Gated Activations** | `swiglu(gate, up)` | `swiglu` | Yes (JAX autodiff) |
+| | `geglu(gate, up, approximate=False)` | `geglu` | Yes (JAX autodiff) |
+| | `reglu(gate, up)` | `reglu` | Yes (JAX autodiff) |
+| | `glu(gate, up, act="silu")` | `glu` | Yes (JAX autodiff) |
+| **Elementwise** | `gelu`, `silu`, `relu`, `leaky_relu`, `sigmoid` | Same | Yes (JAX autodiff) |
+| **Positional** | `apply_rope(q, k=None, cos=None, sin=None, start_pos=0)` | `apply_rope` | Yes (JAX autodiff) |
 | | `precompute_freqs(dim, max_seq_len=4096, base=10000.0)` | `precompute_freqs` | N/A |
-| **Loss Functions** | `cross_entropy(logits, target, ignore_index=-100, label_smoothing=0.0)` | `cross_entropy` | Yes (`custom_vjp`) |
-| | `fused_linear_cross_entropy(x, weight, target, bias=None, ...)` | `fused_linear_cross_entropy` | Yes (`custom_vjp`) |
-| **Attention** | `flash_attention(q, k, v, is_causal=False, sm_scale=None)` | `flash_attention` | Yes |
-| | `flash_decode(q, k, v, sm_scale=None)` | `flash_decode` | No (inf. only) |
+| **Loss Functions** | `cross_entropy(logits, target, ignore_index=-100, label_smoothing=0.0, reduction="mean")` | `cross_entropy` | Yes (JAX autodiff) |
+| | `fused_linear_cross_entropy(x, weight, target, bias=None, ...)` | `fused_linear_cross_entropy` | Yes (JAX autodiff) |
+| **Attention** | `flash_attention(q, k, v, is_causal=False, sm_scale=None)` | `flash_attention` | Yes (JAX autodiff) |
+| | `flash_decode(q, k, v, sm_scale=None)` | `flash_decode` | Inference helper |
+| **Dropout** | `dropout(x, p=0.5, training=True, key=None)` | `dropout` | Yes (`custom_vjp`; `key` required when training & `0 < p < 1`) |
+| | `fused_dropout_add(x, residual, p=0.5, training=True, key=None)` | `fused_dropout_add` | Yes (`custom_vjp`; `key` required when training & `0 < p < 1`) |
 
 ---
 
 ## 3. Key Differences from PyTorch
 
-1. **Explicit Gate and Up Tensors**:
-    In PyTorch, `swiglu(x)` can accept a single tensor of size `2*D` and automatically split it if `up` is None. In JAX, `swiglu(gate, up)` requires both `gate` and `up` to be explicitly passed as separate arrays to preserve compile-time shape guarantees.
-2. **Stateless Modules**:
-    JAX does not provide `nn.Module` classes (such as `RMSNorm` or `RoPE`). Instead, manage weights explicitly in parameter dictionaries (e.g. Flax Linen or Equinox) and pass them directly to functional calls.
-3. **No Dynamic Autograd States**:
-    PyTorch autograd functions store intermediate tensors on `ctx.save_for_backward`. In JAX, forward transforms return explicit residual tuples to backward functions according to standard `custom_vjp` conventions.
+1. **Explicit `gate` and `up` Arrays**: `swiglu(gate, up)` requires both arrays explicitly rather than auto-chunking a single `2*D` tensor.
+2. **Explicit `key` for Dropout**: Calling `dropout` or `fused_dropout_add` with `training=True` and `0 < p < 1` requires an explicit JAX `PRNGKey` or integer seed (raises `ValueError` if `key is None`).
+3. **Stateless Functions**: Manage parameters in your JAX framework (Flax/Equinox/PyTrees) instead of `nn.Module`.
+4. **No Triton Kernels Yet**: All `stackkernels.jax` ops execute pure JAX reference code in `v0.2.0`.
 
 ---
 

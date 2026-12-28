@@ -152,9 +152,15 @@ In standard PyTorch, `scores` requires $O(B \times H \times S_q \times S_k)$ mem
 
 ## 8. Validation Status on T4 and Limitations
 
-- **Tesla T4 (sm75)**: Fully validated in fp16 and fp32. Verified across MHA, GQA, MQA, causal masking, and head dimensions 64 and 128 in `benchmarks/results/validation_t4.json`.
+- **Tesla T4 (`sm75`)**: Use `torch.float16` or `torch.float32` for native Triton kernels; `torch.bfloat16` automatically falls back to PyTorch reference.
+- **When to use**: Prefer `flash_attention` over unfused eager matmul+softmax to avoid materializing the $O(S_q \times S_k)$ attention matrix in VRAM; benchmark against PyTorch `scaled_dot_product_attention` (SDPA) on your GPU to pick the faster kernel for your shape.
+- **Numerical & Layout Fixes (`v0.2.0`)**:
+    - `flash_fwd` guards all-masked causal rows when `S_q > S_k` to prevent `(-inf) - (-inf) = NaN`.
+    - `flash_bwd` respects batch strides in `_bwd_preprocess_kernel` and keeps `do` in input dtype (Tensor Cores) in both `_flash_bwd_dq_kernel` and `_flash_bwd_dkv_kernel`.
+    - `flash_decode` pads non-power-of-2 `SPLIT_KV` to `next_power_of_2` with masked loads and promotes `q`, `k`, `v` to `float32` to prevent FP16 overflow.
 - **Known Limitations**:
-    - BF16 is not supported natively on sm75; falls back to reference code.
-    - Head dimensions must be one of the explicitly tuned sizes: 64, 80, 96, 128, or 256.
-    - `flash_decode` does not support backward differentiation (inference only).
+    - Head dimensions should be one of `64, 80, 96, 128, 256`.
+    - `flash_decode` is inference-only (no backward pass).
+    - `tune()` does not yet accept `config` dicts for attention/decode ops (raises `NotImplementedError`).
+    - GPU regression tests in `tests/test_audit_regressions.py` should be re-run on CUDA before release tagging.
 

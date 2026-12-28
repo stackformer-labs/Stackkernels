@@ -22,7 +22,7 @@ Every kernel in `_core` maps to one of four kernel execution classes based on it
 | `kv_update` (planned) | `elementwise` | `BLOCK_SIZE`, `num_warps` | KV-cache slice streaming updates (Roadmap Stub). |
 | `flash_fwd` | `tiled` | `BLOCK_M`, `BLOCK_N`, `num_warps`, `num_stages` | 2D tiled attention with online-softmax in SRAM. |
 | `flash_bwd` | `tiled` | `BLOCK_M`, `BLOCK_N`, `num_warps` | 2D tiled attention backward for dQ and dK/dV. |
-| `fused_linear_ce` | `tiled` | `CHUNK_SIZE`, `BLOCK_M`, `BLOCK_V`, `BLOCK_K`, `num_warps` | 2D tiled GEMM fused with vocabulary online softmax. |
+| `fused_linear_ce` | `tiled` | `chunk_size` | Chunked token-level `torch.matmul` + Triton online-softmax CE (not a single fused GEMM kernel). |
 | `flash_decode` | `decode` | `SPLIT_KV` (num_splits), `BLOCK_N`, `num_warps` | Split-KV parallelization for single query token over long context. |
 
 ---
@@ -83,7 +83,9 @@ The optimization workflow makes decisions based on the target GPU architecture a
    - Any configuration causing register spills (`n_spills > 0`) is rejected.
 
 6. **Benchmarking & Tie-Breaking (`tune.py`)**:
-   - Measures median kernel latency.
+   - Currently supports GPU tuning for `rms_norm`, `dropout`, and `fused_dropout_add` (`TUNABLE_OPS`); other ops raise `NotImplementedError`.
+   - Uses `bench_fn(..., device="cuda")` with L2 flush and CUDA event synchronization.
+   - Records `None` (never dummy constants) if compiler probing returns `None`, and omits bandwidth stats for ops without a byte-traffic cost model.
    - Candidates within 2% of the fastest latency are tie-broken in favor of fewer registers and higher SM occupancy.
 
 7. **Caching & Persistence (`cache.py`)**:
@@ -98,7 +100,7 @@ The optimization workflow makes decisions based on the target GPU architecture a
 - **Seed Rule**:
   - Sets `BLOCK_SIZE = next_power_of_2(cols)`.
   - Warps scale with block size: 1 warp ($\le 64$), 2 warps ($128$), 4 warps ($512$), 8 warps ($2048$), 16 warps ($>2048$ if supported).
-  - When $cols$ exceeds the single-pass register limit (4096 on sm75, 8192 on sm80+), chunked execution is activated.
+  - When $cols > 8192$, `rms_norm` uses a chunked loop (`BLOCK_SIZE = 4096`), while `layer_norm` and `fused_add_norm` fall back cleanly to the PyTorch reference implementation.
 
 ### 2. Elementwise Class (`_opt/classes/elementwise.py`)
 - **Operations**: `elementwise` (GELU, SiLU, ReLU, etc.), `glu` (SwiGLU, GeGLU), `dropout`, `kv_update`.
@@ -205,8 +207,8 @@ Returns a tuple `(config, explanation_str)` documenting:
 
 Follow this contract when adding a new operator:
 
-- [ ] **1. Kernel Implementation**: Implement Triton kernel in `src/stackkernels/_core/<category>/<op>.py`. Set module-level integer `KERNEL_REV = 1`. Do NOT import `_opt`, `torch`, or `jax` inside `_core`.
-- [ ] **2. Module Registration**: Register op name and module path in `src/stackkernels/_opt/tune.py` in `OP_TO_MODULE`.
+- [ ] **1. Kernel Implementation**: Implement Triton kernel and launcher in `src/stackkernels/_core/<category>/<op>.py`. Set module-level integer `KERNEL_REV = 1`, use `tl.int64` program IDs, and accept an optional `config` dict if tunable.
+- [ ] **2. Module Registration**: Register op name and module path in `src/stackkernels/_opt/tune.py` in `OP_TO_MODULE` (and `TUNABLE_OPS` if `config` is wired).
 - [ ] **3. Kernel Class Assignment**: Map op to its execution class (`row`, `elementwise`, `tiled`, `decode`) in `src/stackkernels/_opt/search_spaces.py` `OP_TO_CLASS`.
 - [ ] **4. Heuristic Wrapper**: Add wrapper in `src/stackkernels/_opt/heuristics/<op>.py` delegating to the appropriate class in `_opt/classes/`.
 - [ ] **5. Framework Wrappers**:

@@ -1,15 +1,18 @@
 """Shipped defaults plus user cache keyed by (op, fingerprint, triton_ver, kernel_rev, dtype, bucket)."""
 
+import functools
 import json
 import os
+import warnings
 from pathlib import Path
 from typing import Any
 
 CacheKey = tuple[str, str, str, int, str, str]
 
 
+@functools.lru_cache(maxsize=1)
 def get_current_triton_version() -> str:
-    """Retrieve active Triton version string or 'unknown'."""
+    """Retrieve active Triton version string or 'unknown' (cached)."""
     try:
         import triton
 
@@ -18,8 +21,9 @@ def get_current_triton_version() -> str:
         return "unknown"
 
 
+@functools.lru_cache(maxsize=64)
 def get_current_kernel_rev(op: str) -> int:
-    """Retrieve KERNEL_REV integer from the op's _core kernel module."""
+    """Retrieve KERNEL_REV integer from the op's _core kernel module (cached)."""
     from stackkernels._opt.tune import get_kernel_rev
 
     return get_kernel_rev(op)
@@ -98,6 +102,7 @@ class TuningCache:
         self,
         cache_dir: Path | str | None = None,
         load_shipped: bool = True,
+        load_user: bool = True,
     ) -> None:
         if cache_dir is None:
             base_dir = os.environ.get("STACKKERNELS_CACHE_DIR")
@@ -114,6 +119,19 @@ class TuningCache:
 
         if load_shipped:
             self.load_shipped()
+
+        if load_user:
+            user_cache_path = self.cache_dir / "user_cache.json"
+            if user_cache_path.is_file():
+                try:
+                    self.load_file(user_cache_path, target=self._user_cache)
+                except (json.JSONDecodeError, OSError, ValueError) as exc:
+                    warnings.warn(
+                        f"Failed to load user tuning cache from {user_cache_path}: {exc}. "
+                        "Continuing with an empty user cache.",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
 
     @property
     def shipped_dir(self) -> Path:

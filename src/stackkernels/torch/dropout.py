@@ -1,5 +1,6 @@
 """Dropout and fused dropout + residual add for PyTorch."""
 
+import warnings
 from typing import Any
 
 import torch
@@ -165,6 +166,12 @@ def dropout(
         training: Apply dropout if True; returns x directly if False. Default: True.
         seed: Optional RNG seed. If provided, ensures deterministic execution.
 
+    Note:
+        CUDA Graphs: when ``seed`` is ``None``, a fresh integer seed is sampled
+        on the host via ``torch.randint(...).item()``, which triggers a host sync
+        and freezes the seed during CUDA Graph capture. Pass an explicit seed
+        when capturing or replaying CUDA Graphs.
+
     Returns:
         Tensor with dropout applied.
     """
@@ -191,6 +198,12 @@ def fused_dropout_add(
         training: Apply dropout if True; returns x + residual if False. Default: True.
         seed: Optional RNG seed.
 
+    Note:
+        CUDA Graphs: when ``seed`` is ``None``, a fresh integer seed is sampled
+        on the host via ``torch.randint(...).item()``, which triggers a host sync
+        and freezes the seed during CUDA Graph capture. Pass an explicit seed
+        when capturing or replaying CUDA Graphs.
+
     Returns:
         Tensor with dropout and residual addition applied.
     """
@@ -202,7 +215,13 @@ class Dropout(nn.Module):
 
     Args:
         p: Probability of an element to be zeroed. Default: 0.5.
-        inplace: Inplace dropout flag (maintained for API parity with nn.Dropout). Default: False.
+        inplace: Unsupported in v0.2.0; passing ``True`` emits a ``UserWarning``
+            and executes out-of-place. Default: False.
+
+    Note:
+        CUDA Graphs: pass an explicit ``seed`` to ``forward(x, seed=...)``; when
+        omitted, a host-side random seed is generated via ``.item()`` and will
+        freeze at capture time.
 
     Examples:
         >>> drop = Dropout(p=0.2)
@@ -214,6 +233,13 @@ class Dropout(nn.Module):
         super().__init__()
         if p < 0.0 or p > 1.0:
             raise ValueError(f"dropout probability has to be between 0 and 1, but got {p}")
+        if inplace:
+            warnings.warn(
+                "StackKernels Dropout does not support in-place execution; "
+                "inplace=True will run out-of-place.",
+                UserWarning,
+                stacklevel=2,
+            )
         self.p = p
         self.inplace = inplace
 
@@ -232,6 +258,11 @@ class FusedDropoutAdd(nn.Module):
 
     Args:
         p: Probability of an element to be zeroed. Default: 0.5.
+
+    Note:
+        CUDA Graphs: pass an explicit ``seed`` to ``forward(x, residual, seed=...)``;
+        when omitted, a host-side random seed is generated via ``.item()`` and
+        will freeze at capture time.
 
     Examples:
         >>> fused = FusedDropoutAdd(p=0.1)
@@ -255,34 +286,6 @@ class FusedDropoutAdd(nn.Module):
 
     def extra_repr(self) -> str:
         return f"p={self.p}"
-
-
-try:
-    @torch.library.custom_op("stackkernels::dropout_op", mutates_args=())
-    def _dropout_op(
-        x: torch.Tensor, p: float, training: bool, seed: int
-    ) -> torch.Tensor:
-        return dropout(x, p=p, training=training, seed=seed)
-
-    @_dropout_op.register_fake
-    def _dropout_op_fake(
-        x: torch.Tensor, p: float, training: bool, seed: int
-    ) -> torch.Tensor:
-        return torch.empty_like(x)
-
-    @torch.library.custom_op("stackkernels::fused_dropout_add_op", mutates_args=())
-    def _fused_dropout_add_op(
-        x: torch.Tensor, residual: torch.Tensor, p: float, training: bool, seed: int
-    ) -> torch.Tensor:
-        return fused_dropout_add(x, residual, p=p, training=training, seed=seed)
-
-    @_fused_dropout_add_op.register_fake
-    def _fused_dropout_add_op_fake(
-        x: torch.Tensor, residual: torch.Tensor, p: float, training: bool, seed: int
-    ) -> torch.Tensor:
-        return torch.empty_like(x)
-except Exception:
-    pass
 
 
 __all__ = [

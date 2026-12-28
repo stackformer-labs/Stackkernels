@@ -134,8 +134,10 @@ StackKernels avoids creating concatenated tensor views and evaluates trigonometr
 
 ## 8. Validation Status on T4 and Limitations
 
-- **Tesla T4 (sm75)**: Fully validated in fp16 and fp32. Verified with GQA ($H_q \neq H_{kv}$), MQA ($H_{kv} = 1$), and non-zero `start_pos`.
+- **Tesla T4 (`sm75`)**: Use `torch.float16` or `torch.float32` for native Triton execution; `torch.bfloat16` automatically falls back to PyTorch reference.
+- **When to use**: Prefer `apply_rope` / `RoPE` to avoid allocating concatenated rotated views (`torch.cat`) in transformer attention projections.
+- **Bounds Validation (`v0.2.0`)**: `rope_fwd` and `rope_bwd` validate `start_pos >= 0`, `start_pos + S <= cos/sin.shape[0]`, and `cos/sin.shape[-1] >= D // 2` before launching Triton kernels, and use `tl.int64` indexing.
 - **Known Limitations**:
-    - BF16 execution on sm75 falls back to reference code.
-    - The head dimension $D$ must be divisible by 2.
+    - `D` must be even.
+    - `tune()` does not yet accept `config` dicts for `rope` (raises `NotImplementedError`).
 

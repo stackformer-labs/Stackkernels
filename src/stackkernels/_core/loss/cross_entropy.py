@@ -25,7 +25,7 @@ def _cross_entropy_fwd_kernel(
     label_smoothing,
     BLOCK_V: tl.constexpr,
 ):
-    row_idx = tl.program_id(0)
+    row_idx = tl.program_id(0).to(tl.int64)
     target = tl.load(Target_ptr + row_idx)
 
     # 1. Compute online softmax: max and sum of exp
@@ -82,6 +82,7 @@ def _cross_entropy_bwd_kernel(
     Target_ptr,
     Lse_ptr,
     dLogits_ptr,
+    stride_dloss,
     stride_logits_m,
     stride_logits_v,
     stride_dlogits_m,
@@ -91,9 +92,10 @@ def _cross_entropy_bwd_kernel(
     ignore_index,
     label_smoothing,
     scale_grad,
+    IS_SCALAR_GRAD: tl.constexpr,
     BLOCK_V: tl.constexpr,
 ):
-    row_idx = tl.program_id(0)
+    row_idx = tl.program_id(0).to(tl.int64)
     target = tl.load(Target_ptr + row_idx)
 
     if target == ignore_index:
@@ -109,7 +111,10 @@ def _cross_entropy_bwd_kernel(
         return
 
     lse = tl.load(Lse_ptr + row_idx).to(tl.float32)
-    dy = tl.load(dLoss_ptr + row_idx).to(tl.float32) * scale_grad
+    if IS_SCALAR_GRAD:
+        dy = tl.load(dLoss_ptr).to(tl.float32) * scale_grad
+    else:
+        dy = tl.load(dLoss_ptr + row_idx * stride_dloss).to(tl.float32) * scale_grad
     smooth_prob = label_smoothing / V
 
     for v_start in range(0, V, BLOCK_V):
@@ -196,12 +201,16 @@ def cross_entropy_bwd(
     num_warps = determine_num_warps(BLOCK_V)
     grid = (M,)
 
+    is_scalar_grad = dloss.numel() == 1
+    stride_dloss = 0 if is_scalar_grad else (dloss.stride(0) if dloss.ndim > 0 else 0)
+
     _cross_entropy_bwd_kernel[grid](
         dloss,
         logits,
         target,
         lse,
         dlogits,
+        stride_dloss,
         logits.stride(0),
         logits.stride(1),
         dlogits.stride(0),
@@ -211,6 +220,7 @@ def cross_entropy_bwd(
         ignore_index,
         label_smoothing,
         scale_grad,
+        IS_SCALAR_GRAD=is_scalar_grad,
         BLOCK_V=BLOCK_V,
         num_warps=num_warps,
     )

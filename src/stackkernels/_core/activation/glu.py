@@ -14,6 +14,15 @@ from stackkernels._opt.heuristics._util import determine_num_warps
 # ACT_TYPE constants: 0 = silu (SwiGLU), 1 = gelu (GeGLU), 2 = relu (ReGLU)
 
 @triton.jit
+def _stable_tanh(k):
+    """Numerically stable tanh without exp(2*k) overflow for large |k|."""
+    abs_k = tl.abs(k)
+    e = tl.exp(-2.0 * abs_k)
+    t_abs = (1.0 - e) / (1.0 + e)
+    return tl.where(k >= 0.0, t_abs, -t_abs)
+
+
+@triton.jit
 def _glu_fwd_kernel(
     Gate_ptr,
     Up_ptr,
@@ -23,7 +32,7 @@ def _glu_fwd_kernel(
     ACT_TYPE: tl.constexpr,
 ):
     """Fused GLU forward kernel."""
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
@@ -38,7 +47,7 @@ def _glu_fwd_kernel(
     elif ACT_TYPE == 1:
         # gelu tanh approximation: 0.5 * g * (1 + tanh(sqrt(2/pi) * (g + 0.044715 * g^3)))
         k = 0.79788456 * (g + 0.044715 * g * g * g)
-        t = (tl.exp(2.0 * k) - 1.0) / (tl.exp(2.0 * k) + 1.0)
+        t = _stable_tanh(k)
         act_g = 0.5 * g * (1.0 + t)
     else:
         # relu
@@ -61,7 +70,7 @@ def _glu_bwd_kernel(
     ACT_TYPE: tl.constexpr,
 ):
     """Fused GLU backward kernel recomputing activations on-chip."""
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
     offsets = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
     mask = offsets < n_elements
 
@@ -79,11 +88,11 @@ def _glu_bwd_kernel(
     elif ACT_TYPE == 1:
         # gelu tanh approximation
         k = 0.79788456 * (g + 0.044715 * g * g * g)
-        exp_2k = tl.exp(2.0 * k)
-        t = (exp_2k - 1.0) / (exp_2k + 1.0)
+        t = _stable_tanh(k)
         act_g = 0.5 * g * (1.0 + t)
         dk = 0.79788456 * (1.0 + 3.0 * 0.044715 * g * g)
-        d_act_g = 0.5 * (1.0 + t) + 0.5 * g * (1.0 - t * t) * dk
+        sech2_term = tl.where(tl.abs(k) > 20.0, 0.0, 0.5 * g * (1.0 - t * t) * dk)
+        d_act_g = 0.5 * (1.0 + t) + sech2_term
     else:
         # relu
         act_g = tl.maximum(g, 0.0)
@@ -116,6 +125,8 @@ def glu_fwd(
     act: Literal["silu", "gelu", "relu"] = "silu",
 ) -> torch.Tensor:
     """Launch Triton forward kernel for GLU."""
+    if gate.shape != up.shape:
+        raise ValueError(f"gate and up must have the same shape, got {gate.shape} and {up.shape}")
     n_elements = gate.numel()
     y = torch.empty_like(gate)
 
@@ -143,6 +154,10 @@ def glu_bwd(
     act: Literal["silu", "gelu", "relu"] = "silu",
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Launch single-pass Triton backward kernel for GLU."""
+    if gate.shape != up.shape:
+        raise ValueError(f"gate and up must have the same shape, got {gate.shape} and {up.shape}")
+    if dy.shape != gate.shape:
+        raise ValueError(f"dy must match gate shape, got {dy.shape} and {gate.shape}")
     n_elements = gate.numel()
     dgate = torch.empty_like(gate)
     dup = torch.empty_like(up)

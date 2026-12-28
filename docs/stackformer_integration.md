@@ -132,5 +132,5 @@ loss = loss_fn(final_hidden_states, model.lm_head.weight, target_token_ids)
 loss.backward()
 ```
 
-This bypasses materializing the large $(B \times S, V)$ logits matrix in global memory, enabling larger batch sizes or longer sequence lengths without out-of-memory errors.
+This avoids materializing the full $(B \times S, V)$ logits matrix in global memory by chunking over tokens with `torch.matmul` and running Triton online-softmax cross-entropy per chunk (with `float32` `dweight`/`dbias` accumulation), enabling larger batch sizes and longer sequences on memory-limited GPUs such as a 16 GB Tesla T4.
 

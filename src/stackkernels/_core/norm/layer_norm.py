@@ -26,7 +26,7 @@ def _layer_norm_fwd_kernel(
     HAS_BIAS: tl.constexpr,
 ):
     """Forward kernel: computes LayerNorm per row and saves mean and rstd."""
-    row_idx = tl.program_id(0)
+    row_idx = tl.program_id(0).to(tl.int64)
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < N
 
@@ -76,8 +76,15 @@ def _layer_norm_bwd_kernel(
     HAS_WEIGHT: tl.constexpr,
     HAS_BIAS: tl.constexpr,
 ):
-    """Single-pass backward kernel: reads x and dy once, computes dx and accumulates dw/db in one pass."""
-    row_idx = tl.program_id(0)
+    """Single-pass backward kernel: reads x and dy once, computes dx and accumulates dw/db in float32.
+
+    Note:
+        ``dW`` and ``dB`` are accumulated across ``grid=(M,)`` via
+        ``tl.atomic_add`` in ``float32`` (no race corruption; cast back to
+        parameter dtype after kernel completion), so floating-point addition
+        order is nondeterministic across runs and may contend for large ``M``.
+    """
+    row_idx = tl.program_id(0).to(tl.int64)
     col_offsets = tl.arange(0, BLOCK_SIZE)
     mask = col_offsets < N
 
@@ -112,14 +119,22 @@ def _layer_norm_bwd_kernel(
     tl.store(dX_ptr + row_idx * stride_dx_row + col_offsets, dx, mask=mask)
 
 
+MAX_LAYER_NORM_COLS = 8192
+
+
 def layer_norm_fwd(
     x: torch.Tensor,
     weight: torch.Tensor | None = None,
     bias: torch.Tensor | None = None,
     eps: float = 1e-5,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Launch Triton forward kernel for LayerNorm."""
+    """Launch Triton forward kernel for LayerNorm (single-pass, supports N <= 8192)."""
     M, N = x.shape
+    if N > MAX_LAYER_NORM_COLS:
+        raise ValueError(
+            f"Triton layer_norm_fwd supports N <= {MAX_LAYER_NORM_COLS}, got N={N}. "
+            "Use stackkernels.torch.layer_norm for automatic PyTorch reference fallback."
+        )
     y = torch.empty_like(x)
     mean = torch.empty((M,), dtype=torch.float32, device=x.device)
     rstd = torch.empty((M,), dtype=torch.float32, device=x.device)
@@ -156,8 +171,13 @@ def layer_norm_bwd(
     rstd: torch.Tensor,
     eps: float = 1e-5,
 ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
-    """Launch single-pass Triton backward kernel for LayerNorm."""
+    """Launch single-pass Triton backward kernel for LayerNorm (supports N <= 8192)."""
     M, N = x.shape
+    if N > MAX_LAYER_NORM_COLS:
+        raise ValueError(
+            f"Triton layer_norm_bwd supports N <= {MAX_LAYER_NORM_COLS}, got N={N}. "
+            "Use stackkernels.torch.layer_norm for automatic PyTorch reference fallback."
+        )
     dx = torch.empty_like(x)
     dw = torch.zeros_like(weight, dtype=torch.float32) if weight is not None else None
     db = torch.zeros_like(bias, dtype=torch.float32) if bias is not None else None

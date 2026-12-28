@@ -1,45 +1,45 @@
 # StackKernels Documentation
 
-This documentation provides guides, API references, and architecture details for StackKernels, a collection of fused Triton kernels for transformer models with PyTorch and JAX bindings.
+Welcome to the documentation for **StackKernels `v0.2.0`** — fused OpenAI Triton kernels for transformer models on PyTorch, paired with pure JAX reference implementations.
 
 ---
 
 ## What is StackKernels?
 
-StackKernels is a library of fused GPU kernels written in OpenAI Triton, designed for transformer training and inference. It provides direct drop-in replacements for core neural network operations—including RMSNorm, LayerNorm, SwiGLU, Rotary Position Embeddings (RoPE), FlashAttention, and fused Linear Cross-Entropy.
+StackKernels is a collection of fused GPU kernels written in OpenAI Triton for transformer training and inference. It offers drop-in functional and `nn.Module` APIs for PyTorch (`RMSNorm`, `LayerNorm`, `SwiGLU`, `RoPE`, `FlashAttention`, `FlashDecode`, `CrossEntropy`, chunked `FusedLinearCrossEntropy`, and low-memory Philox `Dropout`), plus pure JAX reference equivalents (`stackkernels.jax`) for cross-framework parity and autodiff.
 
-The library was created for the Stackformer architecture but can be used as a standalone dependency in any PyTorch or JAX project.
+Originally built for the Stackformer architecture, StackKernels works standalone in any PyTorch project.
 
 ---
 
 ## Key Capabilities
 
-- **Kernel Fusion**: Combines multi-step operations (such as residual addition and normalization, gated activations, or linear projection with cross-entropy) into single-pass GPU kernels, eliminating redundant global memory reads and writes.
-- **Dual Framework Support**: Provides clean, autograd-compatible frontends for both PyTorch (`torch.autograd.Function`, `nn.Module`) and JAX (`custom_vjp`, `triton_call`).
-- **Device-Aware Optimization Layer**: Analyzes hardware attributes (streaming multiprocessors, register files, shared memory limits) and compiler metadata to determine block sizes, warp counts, and pipeline stages without runtime guesswork.
-- **Transparent Fallback**: Automatically routes execution to pure PyTorch or JAX reference implementations when running on CPU or unsupported hardware, ensuring test suites and debugging run everywhere without code changes.
+- **Memory-Saving Fusion**: Fuses multi-step ops (residual add + normalization, gated activations, attention tiling, Philox dropout + residual add) to cut HBM traffic and intermediate allocations.
+- **Chunked Linear Cross-Entropy**: `fused_linear_cross_entropy` chunks over tokens with `torch.matmul` and runs Triton online-softmax cross-entropy per chunk, avoiding materializing full `(B * S, V)` logits in global memory (with `float32` `dweight`/`dbias` accumulation).
+- **Device-Aware Optimization**: Derives block sizes, warp counts, and pipeline stages from each GPU's SM count, register budget, and shared memory limits (`stackkernels._opt`), with persistent 6-tuple caching.
+- **Transparent Fallback**: Routes execution to pure PyTorch reference code on CPU and automatically falls back for `bfloat16` on pre-Ampere GPUs (such as Tesla T4 `sm75`). `stackkernels.jax` uses pure JAX reference implementations (no Triton kernels in `v0.2.0`).
 
 ---
 
-## Navigation Overview
+## Where to Start
 
-- [Getting Started](getting_started.md): Installation instructions per platform, environment verification, and first steps.
-- [User Guide](user_guide/norm.md): In-depth usage guides, signatures, and PyTorch equivalents for each kernel family:
-    - [Normalization](user_guide/norm.md): RMSNorm, LayerNorm, and Fused Add + Norm.
-    - [Activations](user_guide/activation.md): SwiGLU, GeGLU, ReGLU, GELU, and elementwise functions.
-    - [Rotary Position Embedding](user_guide/rope.md): RoPE with GQA and offset decoding support.
-    - [Loss Functions](user_guide/loss.md): Cross-Entropy and Fused Linear Cross-Entropy.
-    - [Attention & Decode](user_guide/attention.md): FlashAttention-2 and Split-KV FlashDecode.
-    - [Dropout, Cache & Sampling](user_guide/dropout_cache_sampling.md): Current status and roadmap for planned kernels.
-    - [JAX Guide](user_guide/jax.md): JAX functional API and differences from PyTorch.
-- [Optimization](optimization/overview.md):
-    - [Optimization Overview](optimization/overview.md): The three configuration levels (auto, override, tune).
-    - [Tuning Guide](optimization/tuning_guide.md): How to use `sk.tune`, inspect `pick(explain=True)`, and manage the persistent cache.
-    - [Design & Pipeline](optimization/design.md): Deep dive into the device-aware optimization architecture.
-- [Backends & Fallback](backends.md): Controlling Triton vs. reference execution and environment variables.
-- [Stackformer Integration](stackformer_integration.md): Step-by-step replacement guide for transformer blocks.
-- [Architecture](architecture.md): Layer contracts and isolation rules.
+- [Getting Started](getting_started.md): Platform installation (`stackkernels[torch]`, optional `[triton]`), CLI verification, and your first kernel call.
+- **Operator Tutorials (User Guide)**:
+    - [Normalization](user_guide/norm.md): `rms_norm`, `layer_norm`, and `fused_add_norm`.
+    - [Activations](user_guide/activation.md): `swiglu`, `geglu`, `reglu`, `glu`, and elementwise activations.
+    - [Rotary Position Embedding](user_guide/rope.md): `apply_rope` and `RoPE` with GQA and decoding offsets.
+    - [Loss Functions](user_guide/loss.md): Online-softmax `cross_entropy` and chunked `fused_linear_cross_entropy`.
+    - [Attention & Decode](user_guide/attention.md): `flash_attention` (MHA/GQA/MQA) and Split-KV `flash_decode`.
+    - [Dropout](user_guide/dropout.md): Stateless Philox `dropout`, `fused_dropout_add`, and unimplemented roadmap stubs.
+    - [JAX Guide](user_guide/jax.md): Pure JAX reference API and differences from PyTorch.
+- **Optimization**:
+    - [Optimization Overview](optimization/overview.md): Auto heuristics, manual overrides, and offline autotuning.
+    - [Tuning Guide](optimization/tuning_guide.md): Using `tune()`, `pick(explain=True)`, calibration, and persistent cache.
+    - [Design & Pipeline](optimization/design.md): Kernel classes, constraints, and resolution hierarchy.
+- [Backends & Fallback](backends.md): Controlling `"auto"`, `"triton"`, and `"reference"` dispatch.
+- [Stackformer Integration](stackformer_integration.md): Step-by-step transformer block replacement.
+- [Architecture](architecture.md): Layer structure and actual import boundaries in `v0.2.0`.
 - [Adding an Op](adding_an_op.md): Contributor checklist for adding new operators.
-- [Troubleshooting](troubleshooting.md): Common installation and runtime errors.
-- [API Reference](api/torch.md): Complete autogenerated API documentation.
+- [Troubleshooting](troubleshooting.md): Common installation, BF16/T4, and runtime fixes.
+- [API Reference](api/torch.md): Autogenerated references for [PyTorch](api/torch.md), [JAX](api/jax.md), and [Optimization](api/opt.md).
 

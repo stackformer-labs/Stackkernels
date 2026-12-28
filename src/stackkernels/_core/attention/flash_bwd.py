@@ -7,7 +7,6 @@ import torch
 import triton
 import triton.language as tl
 
-from stackkernels._opt.heuristics._util import determine_num_warps
 from stackkernels._opt.memory.layout import get_padded_head_dim, validate_attention_layout
 from stackkernels._opt.memory.workspace import allocate_delta_buffer
 
@@ -28,6 +27,7 @@ def _bwd_preprocess_kernel(
     stride_db,
     stride_dh,
     stride_dm,
+    H_q,
     S_q,
     D,
     BLOCK_M: tl.constexpr,
@@ -37,21 +37,34 @@ def _bwd_preprocess_kernel(
     pid_m = tl.program_id(0)
     pid_bh = tl.program_id(1)
 
+    batch_id = pid_bh // H_q
+    head_q = pid_bh % H_q
+
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_d = tl.arange(0, BLOCK_D)
 
     mask_m = offs_m < S_q
     mask_d = offs_d < D
 
-    o_offset = pid_bh * stride_oh + offs_m[:, None] * stride_om + offs_d[None, :] * stride_od
-    do_offset = pid_bh * stride_doh + offs_m[:, None] * stride_dom + offs_d[None, :] * stride_dod
+    o_offset = (
+        batch_id * stride_ob
+        + head_q * stride_oh
+        + offs_m[:, None] * stride_om
+        + offs_d[None, :] * stride_od
+    )
+    do_offset = (
+        batch_id * stride_dob
+        + head_q * stride_doh
+        + offs_m[:, None] * stride_dom
+        + offs_d[None, :] * stride_dod
+    )
 
     o = tl.load(O_ptr + o_offset, mask=mask_m[:, None] & mask_d[None, :], other=0.0).to(tl.float32)
     do = tl.load(dO_ptr + do_offset, mask=mask_m[:, None] & mask_d[None, :], other=0.0).to(tl.float32)
 
     delta = tl.sum(o * do, axis=1)
 
-    delta_offset = pid_bh * stride_dh + offs_m * stride_dm
+    delta_offset = batch_id * stride_db + head_q * stride_dh + offs_m * stride_dm
     tl.store(Delta_ptr + delta_offset, delta, mask=mask_m)
 
 
@@ -131,7 +144,7 @@ def _flash_bwd_dq_kernel(
     )
 
     q = tl.load(Q_ptr + q_offset, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
-    do = tl.load(dO_ptr + do_offset, mask=mask_m[:, None] & mask_d[None, :], other=0.0).to(tl.float32)
+    do = tl.load(dO_ptr + do_offset, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
 
     # Load LSE and Delta: (BLOCK_M,)
     lse_offset = batch_id * stride_lseb + head_q * stride_lseh + offs_m * stride_lsem
@@ -312,7 +325,8 @@ def _flash_bwd_dkv_kernel(
             do_offset = do_base + offs_m[:, None] * stride_dom + offs_d[None, :] * stride_dod
 
             q = tl.load(Q_ptr + q_offset, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
-            do = tl.load(dO_ptr + do_offset, mask=mask_m[:, None] & mask_d[None, :], other=0.0).to(tl.float32)
+            # Keep do in input dtype (FP16/BF16) so tl.dot uses Tensor Cores
+            do = tl.load(dO_ptr + do_offset, mask=mask_m[:, None] & mask_d[None, :], other=0.0)
 
             lse = tl.load(Lse_ptr + lse_base + offs_m * stride_lsem, mask=mask_m, other=0.0)
             delta = tl.load(Delta_ptr + delta_base + offs_m * stride_dm, mask=mask_m, other=0.0)
@@ -410,6 +424,7 @@ def flash_attn_bwd(
         delta.stride(0),
         delta.stride(1),
         delta.stride(2),
+        H_q,
         S_q,
         D,
         BLOCK_M=BLOCK_M,

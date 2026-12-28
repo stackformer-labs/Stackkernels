@@ -5,9 +5,18 @@ from typing import Any, Literal
 import torch
 import torch.nn as nn
 
-from stackkernels._core.norm.fused_add_norm import fused_add_norm_bwd, fused_add_norm_fwd
-from stackkernels._core.norm.layer_norm import layer_norm_bwd, layer_norm_fwd
+from stackkernels._core.norm.fused_add_norm import (
+    MAX_FUSED_ADD_NORM_COLS,
+    fused_add_norm_bwd,
+    fused_add_norm_fwd,
+)
+from stackkernels._core.norm.layer_norm import (
+    MAX_LAYER_NORM_COLS,
+    layer_norm_bwd,
+    layer_norm_fwd,
+)
 from stackkernels._core.norm.rms_norm import rms_norm_bwd, rms_norm_fwd
+from stackkernels._opt.pick import pick
 from stackkernels.torch._dispatch import should_use_triton
 from stackkernels.torch._utils import (
     ensure_contiguous,
@@ -34,8 +43,6 @@ class RMSNormFunction(torch.autograd.Function):
         if use_triton:
             x_2d, orig_shape = flatten_to_2d(x)
             w_contig = ensure_contiguous(weight) if weight is not None else None
-            from stackkernels._opt.pick import pick
-
             cfg = pick(
                 "rms_norm",
                 shape=x_2d.shape,
@@ -155,7 +162,7 @@ class LayerNormFunction(torch.autograd.Function):
         bias: torch.Tensor | None = None,
         eps: float = 1e-5,
     ) -> torch.Tensor:
-        use_triton = should_use_triton(x)
+        use_triton = should_use_triton(x) and x.shape[-1] <= MAX_LAYER_NORM_COLS
         ctx.use_triton = use_triton
         ctx.eps = eps
         ctx.has_weight = weight is not None
@@ -312,7 +319,7 @@ class FusedAddNormFunction(torch.autograd.Function):
         eps: float = 1e-6,
         norm_type: str = "rms_norm",
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        use_triton = should_use_triton(x)
+        use_triton = should_use_triton(x) and x.shape[-1] <= MAX_FUSED_ADD_NORM_COLS
         ctx.use_triton = use_triton
         ctx.eps = eps
         ctx.norm_type = norm_type
@@ -455,67 +462,6 @@ def fused_add_norm(
         tuple (norm_out, res_out)
     """
     return FusedAddNormFunction.apply(x, residual, weight, bias, eps, norm_type)
-
-
-# Register custom_ops for torch.compile / dynamo support without graph breaks
-try:
-    @torch.library.custom_op("stackkernels::rms_norm_op", mutates_args=())
-    def _rms_norm_op(
-        x: torch.Tensor,
-        weight: torch.Tensor | None,
-        eps: float,
-    ) -> torch.Tensor:
-        return rms_norm(x, weight, eps)
-
-    @_rms_norm_op.register_fake
-    def _rms_norm_op_fake(
-        x: torch.Tensor,
-        weight: torch.Tensor | None,
-        eps: float,
-    ) -> torch.Tensor:
-        return torch.empty_like(x)
-
-    @torch.library.custom_op("stackkernels::layer_norm_op", mutates_args=())
-    def _layer_norm_op(
-        x: torch.Tensor,
-        weight: torch.Tensor | None,
-        bias: torch.Tensor | None,
-        eps: float,
-    ) -> torch.Tensor:
-        return layer_norm(x, weight, bias, eps)
-
-    @_layer_norm_op.register_fake
-    def _layer_norm_op_fake(
-        x: torch.Tensor,
-        weight: torch.Tensor | None,
-        bias: torch.Tensor | None,
-        eps: float,
-    ) -> torch.Tensor:
-        return torch.empty_like(x)
-
-    @torch.library.custom_op("stackkernels::fused_add_norm_op", mutates_args=())
-    def _fused_add_norm_op(
-        x: torch.Tensor,
-        residual: torch.Tensor,
-        weight: torch.Tensor | None,
-        bias: torch.Tensor | None,
-        eps: float,
-        norm_type: str,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return fused_add_norm(x, residual, weight, bias, eps, norm_type)
-
-    @_fused_add_norm_op.register_fake
-    def _fused_add_norm_op_fake(
-        x: torch.Tensor,
-        residual: torch.Tensor,
-        weight: torch.Tensor | None,
-        bias: torch.Tensor | None,
-        eps: float,
-        norm_type: str,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        return torch.empty_like(x), torch.empty_like(x)
-except Exception:
-    pass
 
 
 __all__ = [

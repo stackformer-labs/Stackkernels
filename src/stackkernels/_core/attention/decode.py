@@ -9,7 +9,6 @@ import triton.language as tl
 
 from stackkernels._opt.heuristics.flash_decode import heuristic as decode_heuristic
 from stackkernels._opt.memory.layout import get_padded_head_dim, validate_attention_layout
-from stackkernels._opt.memory.workspace import allocate_split_kv_buffers
 
 
 @triton.jit
@@ -63,9 +62,9 @@ def _flash_decode_split_kernel(
     offs_d = tl.arange(0, BLOCK_D)
     mask_d = offs_d < ACTUAL_D
 
-    # Load 1 query vector: (BLOCK_D,)
+    # Load 1 query vector: (BLOCK_D,) promoted to float32 to avoid FP16 overflow
     q_offset = batch_id * stride_qb + head_q * stride_qh + offs_d * stride_qd
-    q = tl.load(Q_ptr + q_offset, mask=mask_d, other=0.0)
+    q = tl.load(Q_ptr + q_offset, mask=mask_d, other=0.0).to(tl.float32)
 
     # Slice range for this split
     n_start_split = split_id * chunk_size
@@ -83,23 +82,25 @@ def _flash_decode_split_kernel(
         mask_n = offs_n < n_end_split
 
         k_offset = k_base + offs_n[:, None] * stride_kn + offs_d[None, :] * stride_kd
-        k = tl.load(K_ptr + k_offset, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
+        k = tl.load(K_ptr + k_offset, mask=mask_n[:, None] & mask_d[None, :], other=0.0).to(tl.float32)
 
-        # qk: (BLOCK_N,)
+        # qk: (BLOCK_N,) in float32
         qk = tl.sum(q[None, :] * k, axis=1) * sm_scale
         qk = tl.where(mask_n, qk, -float("inf"))
 
         local_max = tl.max(qk, axis=0)
         new_m = tl.maximum(m_val, local_max)
 
-        scale = tl.exp(m_val - new_m)
-        p = tl.exp(qk - new_m)
+        is_all_masked = new_m == -float("inf")
+        new_m_safe = tl.where(is_all_masked, 0.0, new_m)
+        scale = tl.where(is_all_masked, 0.0, tl.exp(m_val - new_m_safe))
+        p = tl.where(is_all_masked, 0.0, tl.exp(qk - new_m_safe))
 
         l_val = l_val * scale + tl.sum(p, axis=0)
         acc = acc * scale
 
         v_offset = v_base + offs_n[:, None] * stride_vn + offs_d[None, :] * stride_vd
-        v = tl.load(V_ptr + v_offset, mask=mask_n[:, None] & mask_d[None, :], other=0.0)
+        v = tl.load(V_ptr + v_offset, mask=mask_n[:, None] & mask_d[None, :], other=0.0).to(tl.float32)
 
         # acc += P @ V
         acc += tl.sum(p[:, None] * v, axis=0)
@@ -143,6 +144,7 @@ def _flash_decode_reduce_kernel(
     stride_od,
     B,
     H_q,
+    num_splits,
     SPLIT_KV: tl.constexpr,
     BLOCK_D: tl.constexpr,
     ACTUAL_D: tl.constexpr,
@@ -155,24 +157,26 @@ def _flash_decode_reduce_kernel(
     mask_d = offs_d < ACTUAL_D
 
     offs_s = tl.arange(0, SPLIT_KV)
+    mask_s = offs_s < num_splits
 
     # Load partial max and sum of exp across splits
     pm_offset = batch_id * stride_pmb + head_q * stride_pmh + offs_s * stride_pms
     pls_offset = batch_id * stride_plsb + head_q * stride_plsh + offs_s * stride_plss
 
-    partial_max = tl.load(PartialMax_ptr + pm_offset)
-    partial_lse = tl.load(PartialLse_ptr + pls_offset)
+    partial_max = tl.load(PartialMax_ptr + pm_offset, mask=mask_s, other=-float("inf"))
+    partial_lse = tl.load(PartialLse_ptr + pls_offset, mask=mask_s, other=0.0)
 
     global_max = tl.max(partial_max, axis=0)
+    global_max_safe = tl.where(global_max == -float("inf"), 0.0, global_max)
 
     # Weight per split: l_val * exp(m_val - global_max)
-    weights = partial_lse * tl.exp(partial_max - global_max)
+    weights = tl.where(mask_s, partial_lse * tl.exp(partial_max - global_max_safe), 0.0)
     total_weight = tl.sum(weights, axis=0)
     total_safe = tl.where(total_weight == 0.0, 1.0, total_weight)
 
     acc = tl.zeros((BLOCK_D,), dtype=tl.float32)
 
-    for s in range(0, SPLIT_KV):
+    for s in range(0, num_splits):
         po_offset = (
             batch_id * stride_pob
             + head_q * stride_poh
@@ -180,7 +184,8 @@ def _flash_decode_reduce_kernel(
             + offs_d * stride_pod
         )
         part_out = tl.load(PartialOut_ptr + po_offset, mask=mask_d, other=0.0)
-        w = tl.exp(tl.load(PartialMax_ptr + batch_id * stride_pmb + head_q * stride_pmh + s * stride_pms) - global_max)
+        pm_s = tl.load(PartialMax_ptr + batch_id * stride_pmb + head_q * stride_pmh + s * stride_pms)
+        w = tl.where(pm_s == -float("inf"), 0.0, tl.exp(pm_s - global_max_safe))
         acc += part_out * w
 
     out = acc / total_safe
@@ -303,7 +308,8 @@ def flash_decode(
         out.stride(3),
         B,
         H_q,
-        SPLIT_KV=split_kv,
+        split_kv,
+        SPLIT_KV=SPLIT_KV_CONST,
         BLOCK_D=BLOCK_D,
         ACTUAL_D=D,
         num_warps=2,

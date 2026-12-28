@@ -9,7 +9,7 @@ import torch.nn as nn
 from stackkernels._core.attention.decode import flash_decode as core_flash_decode
 from stackkernels._core.attention.flash_bwd import flash_attn_bwd
 from stackkernels._core.attention.flash_fwd import flash_attn_fwd
-from stackkernels._reference.torch.attention import attention_reference, repeat_kv
+from stackkernels._reference.torch.attention import attention_reference
 from stackkernels.torch._dispatch import should_use_triton
 from stackkernels.torch._utils import ensure_contiguous
 
@@ -81,10 +81,6 @@ class FlashAttentionFunction(torch.autograd.Function):
             return dq, dk, dv, None, None
         else:
             # Reference backward computation
-            B, H_q, S_q, D = q.shape
-            _, H_kv, S_k, _ = k.shape
-            group_size = H_q // H_kv
-
             q_req = q.detach().clone().requires_grad_(True)
             k_req = k.detach().clone().requires_grad_(True)
             v_req = v.detach().clone().requires_grad_(True)
@@ -195,32 +191,6 @@ class FlashAttention(nn.Module):
             is_causal=self.is_causal,
             sm_scale=self.sm_scale,
         )
-
-
-# Register torch.library.custom_op
-try:
-
-    @torch.library.custom_op("stackkernels::flash_attn_op", mutates_args=())
-    def _flash_attn_op(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        is_causal: bool,
-        sm_scale: float | None,
-    ) -> torch.Tensor:
-        return flash_attention(q, k, v, is_causal=is_causal, sm_scale=sm_scale)
-
-    @_flash_attn_op.register_fake
-    def _flash_attn_op_fake(
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        is_causal: bool,
-        sm_scale: float | None,
-    ) -> torch.Tensor:
-        return torch.empty_like(q)
-except Exception:
-    pass
 
 
 __all__ = [

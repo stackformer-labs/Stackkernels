@@ -36,7 +36,7 @@ The explanation trace reveals:
 
 ## 2. Running Autotuning with `tune()`
 
-To autotune an operation from Python:
+To autotune a supported operator from Python (`rms_norm`, `dropout`, or `fused_dropout_add` in `v0.2.0`; other ops raise `NotImplementedError` listing the tunable ops):
 
 ```python
 from stackkernels._opt.tune import tune
@@ -53,10 +53,11 @@ print("Best configuration:", best_config)
 
 ### Tuning via the Command Line Interface
 
-You can also trigger autotuning directly from your terminal:
+You can also trigger autotuning or run a self-contained microbenchmark directly from your terminal:
 
 ```bash
 python -m stackkernels tune --op rms_norm --shape 2 2048 4096 --dtype float16
+python -m stackkernels bench --op rms_norm --shape 2 1024 4096 --dtype float16
 ```
 
 ---
@@ -65,7 +66,7 @@ python -m stackkernels tune --op rms_norm --shape 2 2048 4096 --dtype float16
 
 ### Where the Cache Lives
 
-StackKernels stores persistent tuning data in JSON format:
+StackKernels stores persistent tuning data in JSON format (automatically loaded by `TuningCache.__init__()` on startup, warning gracefully if the JSON file is corrupted):
 - **Default Location**: `~/.cache/stackkernels/user_cache.json`
 - **Custom Location**: Configure the `STACKKERNELS_CACHE_DIR` environment variable:
   ```bash
@@ -82,13 +83,13 @@ op:device_fingerprint:triton_version:kernel_rev:dtype:shape_bucket
 
 Example:
 ```text
-rms_norm:tesla-t4_sm75_40sm_14912mb:3.6.0:1:float16:2048x1024
+rms_norm:tesla-t4_sm75_40sm_14912mb:3.6.0:2:float16:2048x1024
 ```
 
-- **`op`**: Operator name (`rms_norm`, `swiglu`, `flash_attention`).
+- **`op`**: Operator name (`rms_norm`, `dropout`, `fused_dropout_add`, etc.).
 - **`device_fingerprint`**: Hardware descriptor including GPU model, compute capability, SM count, and VRAM.
-- **`triton_version`**: Triton release version. If Triton is upgraded, stale cache entries are automatically invalidated.
-- **`kernel_rev`**: Internal revision integer defined in each `_core` kernel (`KERNEL_REV = 1`). If the kernel math or register allocation changes, bumping this integer invalidates obsolete cache entries.
+- **`triton_version`**: Triton release version (cached with `functools.lru_cache`). If Triton is upgraded, stale cache entries are automatically invalidated.
+- **`kernel_rev`**: Internal revision integer defined in each `_core` kernel (for example, `rms_norm.py` uses `KERNEL_REV = 2`). If the kernel math or register allocation changes, bumping this integer invalidates obsolete cache entries.
 - **`dtype`**: Data type (`float16`, `float32`, `bfloat16`).
 - **`shape_bucket`**: Canonical problem dimensions (e.g. `2048x1024`).
 
@@ -130,5 +131,5 @@ Calibration complete:
   FP32 Throughput:    7.8 TFLOPs
 ```
 
-These measured peaks are stored alongside your device profile and allow the optimization cost model to calculate achieved percentage of hardware peak for every kernel run.
+These measured peaks are stored alongside your device profile on CUDA GPUs (on CPU, `calibrate_device()` returns `calibrated: False` with `None` peak values instead of fabricated numbers). When probing or byte-traffic cost models are unavailable during `tune()`, metadata fields honestly record `None` or omit bandwidth stats.
 

@@ -63,9 +63,9 @@ In our single-pass backward kernel (`_rms_norm_bwd_kernel`):
 2. **2D Matrix Flattening**:
    - Flattening arbitrary multidimensional shapes $(B, S, D)$ into $(M, D)$ ensures clean sequential strides.
 
-3. **Power-of-2 Column Padding**:
-   - `BLOCK_SIZE = triton.next_power_of_2(N)`.
-   - Bounds-checked with column masks (`col_offsets < N`).
+3. **Power-of-2 Column Padding & Chunked Looping**:
+   - `BLOCK_SIZE = min(triton.next_power_of_2(N), 8192)` with column masking (`col_offsets < N`).
+   - When `N > BLOCK_SIZE` (e.g. `N > 8192` or smaller tuned tiles), `SINGLE_PASS=False` runs a two-pass chunked loop instead of silently truncating columns.
 
 4. **Float32 Accumulation**:
    - Sum of squares, variance, reciprocal standard deviation, and intermediate gradient projections are computed in `fp32` to eliminate underflow/overflow risks when activations are in `float16` or `bfloat16`.
@@ -87,9 +87,11 @@ The persistent forward kernel (`_rms_norm_fwd_persistent_kernel`) launches a fix
 3. Processes multiple rows via grid-stride iteration (`while row_idx < M: ... row_idx += num_programs`).
 
 ### Device-Aware Selection Rule
-The optimizer's `pick()` automatically selects `{"variant": "persistent"}` when:
+The optimizer's `pick()` automatically selects `{"variant": "persistent", "sm_count": prof.sm_count}` when:
 - Row count $M > 4 \times \text{SM count}$
 - Column dimension $N \le 2048$
+
+In `v0.2.0`, `rms_norm_fwd` reads `cfg["sm_count"]` (falling back to runtime `multi_processor_count` on CUDA rather than a hardcoded `40` SMs), and `rms_norm_bwd` documents that `float32` `tl.atomic_add` for `dW` is race-free but can exhibit nondeterministic rounding order across runs.
 
 ### Hardware Performance Assessment
 - **CPU / Local Environment**: Evaluated functionally in CPU simulation; verified zero discrepancy in numerical normalization and variance calculation.

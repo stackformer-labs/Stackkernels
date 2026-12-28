@@ -1,5 +1,6 @@
 """Resolution order: user override > user cache > shipped tuned file > class heuristic."""
 
+import math
 from typing import Any
 
 from stackkernels._opt.cache import (
@@ -123,8 +124,6 @@ def pick(
 
     # Check persistent thread variant condition for RMSNorm (stretch Task 10)
     if override is None and op_name in ("rms_norm", "rmsnorm") and chosen_config is not None:
-        import math
-
         if isinstance(shape, (list, tuple)):
             if len(shape) >= 2:
                 m_rows = math.prod(shape[:-1])
@@ -144,6 +143,7 @@ def pick(
 
         if m_rows > (4 * prof.sm_count) and n_cols <= 2048:
             chosen_config["variant"] = "persistent"
+            chosen_config["sm_count"] = prof.sm_count
 
     # If explain is not requested, return chosen config directly
     if not explain:

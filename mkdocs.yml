@@ -1,5 +1,5 @@
 site_name: StackKernels
-site_description: Fast, fused Triton kernels for transformer models — PyTorch and JAX backends.
+site_description: Fast, fused Triton kernels for transformer models — PyTorch Triton frontend with pure JAX reference backend.
 site_url: https://stackformer-labs.github.io/stackkernels/
 repo_url: https://github.com/stackformer-labs/stackkernels
 repo_name: stackformer-labs/stackkernels
@@ -55,7 +55,7 @@ nav:
       - Rotary Position Embedding: user_guide/rope.md
       - Loss Functions: user_guide/loss.md
       - Attention & Decode: user_guide/attention.md
-      - Dropout, Cache & Sampling: user_guide/dropout_cache_sampling.md
+      - Dropout: user_guide/dropout.md
       - JAX Guide: user_guide/jax.md
   - Optimization:
       - Overview: optimization/overview.md

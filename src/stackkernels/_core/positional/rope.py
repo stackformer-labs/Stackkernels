@@ -34,7 +34,7 @@ def _rope_fwd_kernel(
     start_pos,
     BLOCK_D_HALF: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
 
     # Decode 1D pid into (b, s, h)
     h_idx = pid % H
@@ -98,7 +98,7 @@ def _rope_bwd_kernel(
     start_pos,
     BLOCK_D_HALF: tl.constexpr,
 ):
-    pid = tl.program_id(0)
+    pid = tl.program_id(0).to(tl.int64)
 
     h_idx = pid % H
     rem = pid // H
@@ -133,6 +133,36 @@ def _rope_bwd_kernel(
     tl.store(base_dx + (d_offsets + half_D) * stride_dxd, dx2, mask=mask)
 
 
+def _validate_rope_positions(
+    seq_len: int,
+    head_dim: int,
+    cos: torch.Tensor,
+    sin: torch.Tensor,
+    start_pos: int,
+) -> None:
+    if start_pos < 0:
+        raise ValueError(f"start_pos must be non-negative, got {start_pos}")
+    if start_pos + seq_len > cos.shape[0]:
+        raise ValueError(
+            f"RoPE cos table too short: need start_pos + S = {start_pos + seq_len}, "
+            f"got cos.shape[0] = {cos.shape[0]}"
+        )
+    if start_pos + seq_len > sin.shape[0]:
+        raise ValueError(
+            f"RoPE sin table too short: need start_pos + S = {start_pos + seq_len}, "
+            f"got sin.shape[0] = {sin.shape[0]}"
+        )
+    half_d = head_dim // 2
+    if cos.shape[-1] < half_d:
+        raise ValueError(
+            f"RoPE cos table last dim too small: need >= {half_d}, got {cos.shape[-1]}"
+        )
+    if sin.shape[-1] < half_d:
+        raise ValueError(
+            f"RoPE sin table last dim too small: need >= {half_d}, got {sin.shape[-1]}"
+        )
+
+
 def rope_fwd(
     x: torch.Tensor,
     cos: torch.Tensor,
@@ -141,6 +171,7 @@ def rope_fwd(
 ) -> torch.Tensor:
     """Launch Triton forward RoPE kernel for tensor of shape (B, S, H, D)."""
     B, S, H, D = x.shape
+    _validate_rope_positions(S, D, cos, sin, start_pos)
     y = torch.empty_like(x)
     half_D = D // 2
 
@@ -184,6 +215,7 @@ def rope_bwd(
 ) -> torch.Tensor:
     """Launch Triton backward RoPE kernel."""
     B, S, H, D = dy.shape
+    _validate_rope_positions(S, D, cos, sin, start_pos)
     dx = torch.empty_like(dy)
     half_D = D // 2
 

@@ -7,7 +7,6 @@ import torch
 import triton
 import triton.language as tl
 
-from stackkernels._opt.heuristics._util import determine_num_warps
 from stackkernels._opt.memory.layout import get_padded_head_dim, validate_attention_layout
 from stackkernels._opt.memory.workspace import allocate_lse_buffer
 
@@ -127,12 +126,14 @@ def _flash_fwd_kernel(
 
         qk = tl.where(valid, qk, -float("inf"))
 
-        # Online softmax update
+        # Online softmax update (guard all-masked rows where new_m == -inf to avoid NaN)
         local_max = tl.max(qk, axis=1)
         new_m = tl.maximum(m_val, local_max)
 
-        scale = tl.exp(m_val - new_m)
-        p = tl.exp(qk - new_m[:, None])
+        is_all_masked = new_m == -float("inf")
+        new_m_safe = tl.where(is_all_masked, 0.0, new_m)
+        scale = tl.where(is_all_masked, 0.0, tl.exp(m_val - new_m_safe))
+        p = tl.where(is_all_masked[:, None], 0.0, tl.exp(qk - new_m_safe[:, None]))
 
         l_val = l_val * scale + tl.sum(p, axis=1)
         acc = acc * scale[:, None]
