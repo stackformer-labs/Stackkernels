@@ -505,10 +505,10 @@ def test_b19_rope_bounds_and_dropout_warning_and_jax_key():
 
 
 def test_b20_version_packaging_and_truthful_readme():
-    """B20: version matches pyproject.toml, triton moved out of required deps, README truthful."""
+    """B20: version unified to 0.2.0, triton moved out of required deps, README truthful."""
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.1.0"
-    assert stackkernels.__version__ == "0.1.0"
+    assert pyproject["project"]["version"] == "0.2.0"
+    assert stackkernels.__version__ == "0.2.0"
     deps = pyproject["project"].get("dependencies", [])
     assert not any("triton" in d.lower() for d in deps)
     opt_deps = pyproject["project"].get("optional-dependencies", {})

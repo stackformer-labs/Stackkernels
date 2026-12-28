@@ -243,27 +243,33 @@ For detailed instructions, see the [Tuning Guide](docs/optimization/tuning_guide
 ## Performance
 
 <!-- PERFORMANCE:START -->
-> **Status:** *Pending T4 `fp16` benchmark run.* Run `local_benchmarks/t4_benchmark_suite.ipynb` (gitignored) on a free-tier Colab/Kaggle **NVIDIA Tesla T4 (`sm75`, 16 GB VRAM)** and paste the generated Markdown summary table below.
+**Environment:** `Tesla T4 (sm75, 14.56 GB)` · `dtype: float16` (native BF16 unavailable on `sm75`) · `PyTorch: 2.14.1+cu130` · `Triton: 3.8.0` · `Liger-Kernel: unknown` · `StackKernels: v0.1.0` (commit `a1cd1f5`, identical code to `v0.2.0`) · `warmup=20, iters=50, L2 flush=on`
 
-**Environment (fill after run):** `NVIDIA Tesla T4 (sm75, 16 GB)` · `dtype: float16` (native BF16 unavailable on `sm75`) · `PyTorch: TBD` · `Triton: TBD` · `Liger-Kernel: TBD` · `StackKernels: v0.2.0` · `warmup=20, iters=50, L2 flush=on`
+Numbers show **median latency (ms) / peak activation VRAM delta (MB)** above baseline inputs & weights.
 
-| Operator | Shape | Mode | StackKernels (ms / MB) | PyTorch Eager (ms / MB) | `torch.compile` (ms / MB) | Liger-Kernel (ms / MB) | Speedup vs Eager | Peak VRAM Delta vs Eager |
+| Operator | Shape | Mode | StackKernels (ms / MB) | PyTorch Eager (ms / MB) | `torch.compile` / SDPA (ms / MB) | Liger-Kernel (ms / MB) | Speedup vs Eager | Peak VRAM Δ vs Eager |
 |:---|:---|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
-| `rms_norm` | `4096x1024` | Fwd+Bwd | — | — | — | — | — | — |
-| `rms_norm` | `4096x2048` | Fwd+Bwd | — | — | — | — | — | — |
-| `rms_norm` | `4096x4096` | Fwd+Bwd | — | — | — | — | — | — |
-| `swiglu` | `4096x2048` | Fwd+Bwd | — | — | — | — | — | — |
-| `swiglu` | `4096x4096` | Fwd+Bwd | — | — | — | — | — | — |
-| `swiglu` | `4096x8192` | Fwd+Bwd | — | — | — | — | — | — |
-| `rope` | `2x1024x(16/4)x64` | Fwd+Bwd | — | — | — | — | — | — |
-| `rope` | `2x1024x(16/4)x128` | Fwd+Bwd | — | — | — | — | — | — |
-| `fused_linear_ce` | `2048x2048 -> 32000` | Fwd+Bwd | — | — | N/A | — | — | — |
-| `fused_linear_ce` | `2048x2048 -> 64000` | Fwd+Bwd | — | — | N/A | — | — | — |
-| `flash_attention` (MHA) | `2x8x512x64` causal | Fwd+Bwd | — | — | SDPA: — | N/A | — | — |
-| `flash_attention` (MHA) | `2x8x1024x64` causal | Fwd+Bwd | — | — | SDPA: — | N/A | — | — |
-| `flash_attention` (MHA) | `2x8x2048x64` causal | Fwd+Bwd | — | — | SDPA: — | N/A | — | — |
-| `flash_attention` (GQA) | `2x(8/2)x1024x64` causal | Fwd+Bwd | — | — | SDPA: — | N/A | — | — |
-| Mini-Transformer Block | `2x1024x1024` | Fwd+Bwd | — | — | — | — | — | — |
+| `rms_norm` | `4096x1024` | Fwd+Bwd | acc_fail (`max_err=0.125`)¹ | 2.60 ms / 104 MB | acc_fail (`max_err=0.125`)¹ | 0.57 ms / 16 MB | — | — |
+| `rms_norm` | `4096x2048` | Fwd+Bwd | acc_fail (`max_err=0.125`)¹ | 5.00 ms / 208 MB | acc_fail (`max_err=0.125`)¹ | 0.62 ms / 32 MB | — | — |
+| `rms_norm` | `4096x4096` | Fwd+Bwd | acc_fail (`max_err=0.125`)¹ | 9.14 ms / 416 MB | acc_fail (`max_err=0.125`)¹ | 0.73 ms / 65 MB | — | — |
+| `swiglu` | `4096x2048` | Fwd+Bwd | **0.54 ms / 48 MB** | 3.40 ms / 208 MB | 0.99 ms / 48 MB | 0.56 ms / 16 MB | **6.35×** | -160 MB |
+| `swiglu` | `4096x4096` | Fwd+Bwd | **1.06 ms / 96 MB** | 6.65 ms / 416 MB | 1.04 ms / 96 MB | 1.10 ms / 32 MB | **6.29×** | -320 MB |
+| `swiglu` | `4096x8192` | Fwd+Bwd | **2.12 ms / 192 MB** | 13.08 ms / 832 MB | 2.12 ms / 192 MB | 2.25 ms / 64 MB | **6.18×** | -640 MB |
+| `rope` | `2x1024x(16/4)x64` | Fwd+Bwd | **0.58 ms / 10 MB** | 1.55 ms / 40 MB | 0.48 ms / 10 MB | 0.67 ms / 14 MB | **2.66×** | -30 MB |
+| `rope` | `2x1024x(16/4)x128` | Fwd+Bwd | **0.53 ms / 20 MB** | 3.15 ms / 81 MB | 0.48 ms / 20 MB | 0.73 ms / 28 MB | **5.91×** | -61 MB |
+| `fused_linear_ce` | `2048x2048 -> 32000` | Fwd+Bwd | 95.97 ms / **509 MB** | 39.74 ms / 750 MB | N/A (dynamic chunked loss) | 105.69 ms / 517 MB | **0.41×** (1.10× vs Liger) | **-241 MB** |
+| `fused_linear_ce` | `2048x2048 -> 64000` | Fwd+Bwd | 192.53 ms / **1008 MB** | 78.31 ms / 1500 MB | N/A (dynamic chunked loss) | 382.46 ms / 1016 MB | **0.41×** (1.99× vs Liger) | **-492 MB** |
+| `flash_attention` (MHA) | `2x(8/8)x512x64` | Fwd+Bwd | 13.84 ms / **4 MB** | 3.24 ms / 70 MB | SDPA: 0.57 ms / 7 MB | N/A | 0.23× | **-66 MB** |
+| `flash_attention` (MHA) | `2x(8/8)x1024x64` | Fwd+Bwd | 50.62 ms / **8 MB** | 9.45 ms / 269 MB | SDPA: 0.87 ms / 14 MB | N/A | 0.19× | **-261 MB** |
+| `flash_attention` (MHA) | `2x(8/8)x2048x64` | Fwd+Bwd | 195.09 ms / **16 MB** | 36.05 ms / 1052 MB | SDPA: 3.66 ms / 28 MB | N/A | 0.18× | **-1036 MB** |
+| `flash_attention` (GQA) | `2x(8/2)x1024x64` | Fwd+Bwd | 51.72 ms / **5 MB** | 9.70 ms / 269 MB | SDPA: 0.86 ms / 15 MB | N/A | 0.19× | **-264 MB** |
+| `mini_block` | `2x1024x1024` | Fwd+Bwd | 108.11 ms / 99 MB | 15.76 ms / 190 MB | 10.00 ms / 83 MB | 11.29 ms / 82 MB | 0.15× | -92 MB |
+
+### Key Takeaways (Honest T4 `fp16` Summary)
+- **Clear latency + VRAM wins:** `swiglu` is **6.18–6.35× faster** than Eager (and slightly faster than Liger-Kernel) with **-160 to -640 MB** peak VRAM delta. `rope` is **2.66–5.91× faster** than Eager (and faster than Liger-Kernel) with **-30 to -61 MB** peak VRAM delta.
+- **Memory-bound loss tradeoff:** `fused_linear_ce` cuts peak activation VRAM by **-241 MB (`V=32k`) and -492 MB (`V=64k`)** vs Eager and runs **1.10×–1.99× faster than Liger-Kernel**, while running slower than unfused Eager (`0.41×`) because chunking trades extra kernel launches and recomputation for VRAM savings.
+- **Known `v0.2.0` bottleneck:** `flash_attention` saves substantial VRAM (**-1036 MB** vs Eager at `S=2048`, lower peak delta than SDPA), but its Triton `sm75` latency is currently **much slower than PyTorch SDPA** (`195.09 ms` vs `3.66 ms` at `S=2048`), which dominates `mini_block` end-to-end runtime. On T4, prefer PyTorch SDPA for speed unless optimizing the Triton attention kernel in a future release.
+- ¹ **Note on `rms_norm` accuracy gate:** Both StackKernels and `torch.compile` triggered the harness's strict `atol=2e-2` gate with `max_err=0.125` on `M=4096` `fp16` runs (1–2 ULPs in `fp16` when summing 4096 rows for `dW`; Liger-Kernel passed with `max_err=0.0625`). Re-timing with an `fp32` reference / appropriate `dW` reduction tolerance is planned for `v0.2.1`.
 <!-- PERFORMANCE:END -->
 
 ---

@@ -29,7 +29,7 @@ def test_import_with_blocked_torch_and_jax():
 
             # Basic attributes must be accessible
             assert hasattr(stackkernels, "__version__")
-            assert stackkernels.__version__ == "0.1.0"
+            assert stackkernels.__version__ == "0.2.0"
 
             # Options must work
             assert hasattr(stackkernels, "options")
