@@ -3,9 +3,16 @@
 import importlib
 import inspect
 import json
+import re
 import sys
-import tomllib
 from pathlib import Path
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python < 3.11
+    try:
+        import tomli as tomllib  # type: ignore[no-redef]
+    except ModuleNotFoundError:
+        tomllib = None  # type: ignore[assignment]
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -506,13 +513,20 @@ def test_b19_rope_bounds_and_dropout_warning_and_jax_key():
 
 def test_b20_version_packaging_and_truthful_readme():
     """B20: version unified to 0.2.0, triton moved out of required deps, README truthful."""
-    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert pyproject["project"]["version"] == "0.2.0"
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    if tomllib is not None:
+        pyproject = tomllib.loads(pyproject_text)
+        assert pyproject["project"]["version"] == "0.2.0"
+        deps = pyproject["project"].get("dependencies", [])
+        assert not any("triton" in d.lower() for d in deps)
+        opt_deps = pyproject["project"].get("optional-dependencies", {})
+        assert "triton" in opt_deps
+    else:
+        assert re.search(r'^version\s*=\s*"0\.2\.0"', pyproject_text, re.MULTILINE)
+        deps_match = re.search(r"^dependencies\s*=\s*\[(.*?)\]", pyproject_text, re.MULTILINE | re.DOTALL)
+        assert deps_match is not None and "triton" not in deps_match.group(1).lower()
+        assert re.search(r"^triton\s*=\s*\[", pyproject_text, re.MULTILINE)
     assert stackkernels.__version__ == "0.2.0"
-    deps = pyproject["project"].get("dependencies", [])
-    assert not any("triton" in d.lower() for d in deps)
-    opt_deps = pyproject["project"].get("optional-dependencies", {})
-    assert "triton" in opt_deps
 
     changelog = (REPO_ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
     assert "## [0.2.0]" in changelog
